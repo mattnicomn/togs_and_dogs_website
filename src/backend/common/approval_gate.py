@@ -9,6 +9,11 @@ Rules (owner decisions D1-D3, B3, 2026-12-14):
    booking the tenant client profile ``COMPANY#<tenant>/CLIENT#<client_id>`` must
    exist and must not be deleted. (A new-customer intake has no profile yet; its
    profile is created by the approval itself.)
+
+New-customer onboarding (stored ``workflow_type == CUSTOMER_INTAKE``) needs rules
+1 and 2 only: the client cannot reach a quote before this approval creates their
+profile, so rules 3-4 would make onboarding impossible. Every visit booking
+(including the new client's later portal bookings) needs all four rules.
 2. Client-level Meet & Greet: ``CLIENT#<client_id>/METADATA`` has
    ``meet_and_greet_completed is True`` AND ``company_id`` equal to the caller's
    tenant. Pet flags and request status are never evidence (pet records created
@@ -121,8 +126,14 @@ def evaluate_approval(request_item, company_id, workflow_type=None):
     if not client_id:
         return _blocked(CODE_TENANT, 'client id missing')
 
-    workflow = str(workflow_type or request_item.get('workflow_type') or 'VISIT_BOOKING').upper()
-    if workflow != 'CUSTOMER_INTAKE' and not tenant_client_profile_exists(company_id, client_id):
+    # New-customer onboarding is identified ONLY by the server-written stored
+    # workflow_type (the public intake path writes CUSTOMER_INTAKE; the client portal
+    # writes VISIT_BOOKING). The caller's resolved/heuristic workflow is never used
+    # to relax a rule, so a legacy record without workflow_type gets the strict
+    # visit-booking rules. ``workflow_type`` stays in the signature for callers.
+    del workflow_type
+    is_new_customer_intake = str(request_item.get('workflow_type') or '').upper() == 'CUSTOMER_INTAKE'
+    if not is_new_customer_intake and not tenant_client_profile_exists(company_id, client_id):
         return _blocked(CODE_TENANT, 'tenant client profile missing or deleted')
 
     # Client-level, tenant-tagged Meet & Greet evidence only.
@@ -131,6 +142,17 @@ def evaluate_approval(request_item, company_id, workflow_type=None):
         return _blocked(CODE_MEET_GREET, 'meet & greet record not tagged with this tenant')
     if meta.get('meet_and_greet_completed') is not True:
         return _blocked(CODE_MEET_GREET, 'meet & greet not completed')
+
+    # New-customer onboarding approval (CUSTOMER_INTAKE): the client has no profile
+    # or portal access until this approval creates/links the profile, so they cannot
+    # see or accept a quote for the intake request (GET /client/quotes resolves the
+    # request under the signed-in client's own profile id). Requiring an accepted
+    # quote here would make onboarding impossible. The onboarding approval therefore
+    # requires tenant ownership + verified Meet & Greet only; the accepted-quote and
+    # payment rules (B3) apply to every visit-booking approval, including the new
+    # client's later bookings from the portal.
+    if is_new_customer_intake:
+        return ApprovalDecision(True, reason='new-customer onboarding: meet & greet verified')
 
     # Accepted current quote revision, amount above 0, no implicit exemption.
     quote_status = request_item.get('quote_status')

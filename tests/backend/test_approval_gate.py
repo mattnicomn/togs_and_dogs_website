@@ -134,13 +134,30 @@ def test_visit_booking_needs_live_tenant_client_profile():
                                                'deleted_at': '2026-01-01'}).code == ag.CODE_TENANT
 
 
-def test_new_customer_intake_has_no_profile_yet_but_needs_everything_else():
-    d = decide(accepted_request(workflow_type='CUSTOMER_INTAKE'), workflow='CUSTOMER_INTAKE',
-               profile=False)
-    assert d.ok
-    d = decide(accepted_request(workflow_type='CUSTOMER_INTAKE', quote_status='SENT'),
-               workflow='CUSTOMER_INTAKE', profile=False)
-    assert d.code == ag.CODE_QUOTE
+def test_new_customer_intake_needs_tenant_and_meet_greet_but_no_quote():
+    # The client has no profile/portal before this approval, so no quote can be
+    # accepted yet; onboarding approval needs tenant + verified Meet & Greet only.
+    intake = accepted_request(workflow_type='CUSTOMER_INTAKE', quote_status=None,
+                              quote_revision=None, quote_accepted_revision=None,
+                              quote_amount_cents=None)
+    intake = {k: v for k, v in intake.items() if v is not None}
+    assert decide(intake, workflow='CUSTOMER_INTAKE', profile=False).ok
+    assert decide(dict(intake, quote_status='SENT'), profile=False).ok
+    # ...but Meet & Greet and tenant are still required.
+    assert decide(intake, profile=False, meta={'company_id': TENANT}).code == ag.CODE_MEET_GREET
+    assert decide(intake, profile=False, meta={'meet_and_greet_completed': True}).code == ag.CODE_MEET_GREET
+    assert decide(dict(intake, company_id=OTHER), profile=False).code == ag.CODE_TENANT
+
+
+def test_intake_exemption_uses_only_the_stored_workflow_type():
+    # A record whose stored workflow is not CUSTOMER_INTAKE never gets the exemption,
+    # even if a caller (or a legacy heuristic) resolves it as an intake.
+    legacy = accepted_request(quote_status='SENT', quote_accepted_revision=None)
+    legacy.pop('workflow_type')
+    assert decide(legacy, workflow='CUSTOMER_INTAKE').code == ag.CODE_QUOTE
+    visit = accepted_request(quote_status='SENT', quote_accepted_revision=None)
+    assert decide(visit, workflow='CUSTOMER_INTAKE').code == ag.CODE_QUOTE
+    assert decide(dict(visit, workflow_type='customer_intake_x')).code == ag.CODE_QUOTE
 
 
 def test_cross_tenant_request_is_blocked():
