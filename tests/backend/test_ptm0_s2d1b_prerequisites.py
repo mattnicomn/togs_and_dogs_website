@@ -208,6 +208,11 @@ def test_review_producer_persisted_tenant(world, monkeypatch, tenant):
     client = Mock()
     monkeypatch.setattr(review.boto3, 'client', Mock(return_value=client))
     monkeypatch.setenv('JOB_FUNCTION_NAME', 'offline-job')
+    # R1: approval evidence is covered by test_approval_gate.py; this test pins
+    # the job producer's tenant, so the gate is satisfied here.
+    from common.approval_gate import ApprovalDecision
+    monkeypatch.setattr('common.approval_gate.evaluate_approval',
+                        lambda *a, **k: ApprovalDecision(True))
     response = review.handler(event(tenant, {'request_id': 'r', 'client_id': 'c',
         'status': 'APPROVED', 'company_id': 'hostile_body'}), None)
     assert response['statusCode'] == 200

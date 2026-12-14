@@ -3726,8 +3726,10 @@ def handler(event, context):
 
         elif http_method == 'POST':
             role = get_effective_role(event)
-            if role not in ['owner', 'admin', 'staff']:
-                return error(403, "Forbidden", event)
+            # R1: record status/lifecycle actions are owner/admin only. Staff execute
+            # visits through /admin/job/start|complete (handled above).
+            if role not in ['owner', 'admin']:
+                return error(403, "Forbidden: Only owners and admins can change booking status", event)
                 
             claims = get_claims(event)
             user_email = (claims.get('email') or "").lower().strip() or claims.get('username') or 'admin-api'
@@ -3911,12 +3913,39 @@ def handler(event, context):
                         results["failures"].append({"record": f"{actual_pk}/{actual_sk}", "reason": "Record is not Archived"})
                         continue
 
+                    # R1 approval gate for bulk status actions: a NEW approval or
+                    # assignment needs the same evidence as /admin/review, checked per
+                    # record before any write, calendar call, notification or cascade.
+                    from common.approval_gate import (
+                        BULK_GATED_TARGET_STATUSES, requires_approval_gate,
+                        evaluate_approval, has_prior_approval_evidence,
+                    )
+                    if (actual_pk.startswith('REQ#') and new_status in BULK_GATED_TARGET_STATUSES
+                            and requires_approval_gate(prev_status, new_status, BULK_GATED_TARGET_STATUSES)):
+                        decision = evaluate_approval(current_item, _action_company_id)
+                        if not decision.ok:
+                            results["skipped"] += 1
+                            results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                        "reason": decision.message,
+                                                        "code": decision.code})
+                            print(f"REJECTED: [AdminBulk] {action} blocked for {actual_pk}: {decision.code} ({decision.reason})")
+                            continue
+
                     db_success = False
                     effective_new_status = new_status
 
                     if action in ['MARK_TEST', 'UNMARK_TEST', 'UNARCHIVE']:
                         if action == 'UNARCHIVE':
+                            # R1 safe unarchive: restore to APPROVED/ASSIGNED only when the
+                            # record was approved before AND still passes the approval
+                            # gate; otherwise it returns to PENDING_REVIEW for review.
                             effective_new_status = 'ASSIGNED' if current_item.get('worker_id') else 'APPROVED'
+                            if not (has_prior_approval_evidence(current_item)
+                                    and evaluate_approval(current_item, _action_company_id).ok):
+                                effective_new_status = 'PENDING_REVIEW'
+                                results.setdefault("notes", []).append({
+                                    "record": f"{actual_pk}/{actual_sk}",
+                                    "note": "Restored to Pending Review: approval requirements not met."})
                             update_expr = "SET #stat = :s, updated_at = :now, updated_by = :ub"
                             expr_attr_names = {"#stat": "status"}
                             expr_attr_vals = {
