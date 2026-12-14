@@ -23,6 +23,7 @@ vi.mock('../src/api/client', () => ({
 
 vi.mock('../src/components/AdminDashboard', () => ({ default: () => <div>Admin dashboard</div> }));
 vi.mock('../src/components/PortalGateway', () => ({ default: () => <div>Portal gateway route</div> }));
+vi.mock('../src/components/Home', () => ({ default: () => <div>Home route</div> }));
 vi.mock('../src/components/About', () => ({ default: () => <div>About</div> }));
 vi.mock('../src/components/Services', () => ({ default: () => <div>Services</div> }));
 vi.mock('../src/components/IntakeForm', () => ({ default: () => <div>Intake</div> }));
@@ -68,7 +69,8 @@ const renderAt = (path) => render(
   </MemoryRouter>
 );
 
-const DEFAULT_BRAND = 'Pet Care Admin: A Pet Business Platform';
+// Pilot brand (2026-12-14): without tenant info the admin shell shows the working brand.
+const DEFAULT_BRAND = 'Togs & Dogs Staff Portal';
 
 // jsdom has no matchMedia; App's responsive-drawer effect needs a minimal stand-in.
 if (!window.matchMedia) {
@@ -119,9 +121,16 @@ describe('App shell tenant presentation', () => {
   });
 
   it('does not read tenant info on a non-admin route', async () => {
+    // Pilot (2026-12-14): "/" is the customer homepage; the chooser moved to /portal.
     renderAt('/');
-    expect(await screen.findByText('Portal gateway route')).toBeInTheDocument();
+    expect(await screen.findByText('Home route')).toBeInTheDocument();
     await act(async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); });
+    expect(getTenantInfo).not.toHaveBeenCalled();
+  });
+
+  it('serves the portal chooser at /portal', async () => {
+    renderAt('/portal');
+    expect(await screen.findByText('Portal gateway route')).toBeInTheDocument();
     expect(getTenantInfo).not.toHaveBeenCalled();
   });
 });

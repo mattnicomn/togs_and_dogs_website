@@ -1,7 +1,7 @@
 {
-  "name": "Tog & Dogs Operations Portal",
-  "short_name": "Tog & Dogs",
-  "description": "Pet care scheduling and operations management",
+  "name": "Togs & Dogs",
+  "short_name": "Togs & Dogs",
+  "description": "Request pet sitting and dog walking, and follow your bookings.",
   "start_url": "/",
   "scope": "/",
   "id": "/",
