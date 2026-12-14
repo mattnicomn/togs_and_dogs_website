@@ -1,0 +1,160 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { getAdminRequest, startJob, completeJob } from '../api/client';
+
+/**
+ * R2: Start / Complete for each exact visit of a scheduled booking (web).
+ *
+ * Loads the booking detail (GET /admin/requests/{id}?clientId=…), whose visit list
+ * the server already scopes to the signed-in staff member's own visits. Each button
+ * sends that visit's exact job_id + request_id. The server enforces ownership:
+ * staff can act only on visits assigned to them (403 otherwise).
+ *
+ * A shared in-flight lock prevents double submits and Start/Complete races.
+ */
+const resolveIds = (item) => {
+  const reqId = item?.request_id || (String(item?.PK || '').startsWith('REQ#') ? String(item.PK).slice(4) : null);
+  const clientId = item?.client_id || (String(item?.SK || '').startsWith('CLIENT#') ? String(item.SK).slice(7) : null);
+  return { reqId, clientId };
+};
+
+const formatDay = (d) => {
+  if (!d) return 'Date TBD';
+  const parsed = new Date(`${d}T00:00:00`);
+  return Number.isNaN(parsed.getTime()) ? d : parsed.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+};
+
+const fetchVisits = (reqId, clientId) =>
+  new Promise((resolve) => resolve(getAdminRequest(reqId, clientId)))
+    .then((detail) => ({ ok: true, jobs: detail?.job_completion_summary?.jobs || [] }))
+    .catch((err) => ({ ok: false, status: err?.status }));
+
+const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
+  const { reqId, clientId } = resolveIds(request);
+  const [jobs, setJobs] = useState([]);
+  const [loadState, setLoadState] = useState('loading');
+  const [busyJob, setBusyJob] = useState(null);
+  const [notes, setNotes] = useState({});
+  const [message, setMessage] = useState(null);
+  const lockRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!reqId || !clientId) return undefined;
+    fetchVisits(reqId, clientId).then((res) => {
+      if (!active) return;
+      setJobs(res.ok ? res.jobs : []);
+      setLoadState(res.ok ? 'ready' : (res.status === 403 ? 'forbidden' : 'error'));
+    });
+    return () => { active = false; };
+  }, [reqId, clientId]);
+
+  if (!['owner', 'admin', 'staff'].includes(userRole)) return null;
+  if (!reqId || !clientId) return null;
+
+  const reload = () => fetchVisits(reqId, clientId).then((res) => {
+    setJobs(res.ok ? res.jobs : []);
+    setLoadState(res.ok ? 'ready' : (res.status === 403 ? 'forbidden' : 'error'));
+  });
+
+  const act = async (job, kind) => {
+    if (lockRef.current) return;
+    lockRef.current = true;
+    setBusyJob(job.job_id);
+    setMessage(null);
+    try {
+      if (kind === 'start') {
+        await startJob(job.job_id, job.request_id || reqId);
+        setMessage({ type: 'success', text: 'Visit started.' });
+      } else {
+        await completeJob(job.job_id, job.request_id || reqId, notes[job.job_id] || '');
+        setNotes((prev) => ({ ...prev, [job.job_id]: '' }));
+        setMessage({ type: 'success', text: 'Visit marked complete. Thank you!' });
+      }
+      await reload();
+      onChanged?.();
+    } catch (err) {
+      if (err?.status === 403) {
+        setMessage({ type: 'error', text: err.message || 'You can only update visits assigned to you.' });
+      } else if (err?.status === 401) {
+        setMessage({ type: 'error', text: 'Your session has ended. Please sign in again.' });
+      } else {
+        setMessage({ type: 'error', text: `Couldn't update this visit: ${err?.message || 'please try again.'}` });
+      }
+    } finally {
+      lockRef.current = false;
+      setBusyJob(null);
+    }
+  };
+
+  return (
+    <section className="card-section visit-execution-panel" data-testid="visit-execution-panel" style={{ marginTop: '24px' }}>
+      <h3>Visits</h3>
+      {loadState === 'loading' && <p className="micro-text">Loading visits…</p>}
+      {loadState === 'error' && (
+        <div role="alert">
+          <p>We couldn&apos;t load the visits for this booking.</p>
+          <button type="button" className="btn-small" onClick={reload}>Try again</button>
+        </div>
+      )}
+      {loadState === 'forbidden' && <p role="alert">You can only see visits assigned to you.</p>}
+      {loadState === 'ready' && jobs.length === 0 && (
+        <p className="micro-text">No visits are scheduled for you on this booking yet.</p>
+      )}
+      {message && (
+        <p className={`visit-message visit-message--${message.type}`} role={message.type === 'error' ? 'alert' : 'status'}>
+          {message.text}
+        </p>
+      )}
+      {loadState === 'ready' && jobs.length > 0 && (
+        <ul className="visit-list" style={{ listStyle: 'none', padding: 0, margin: '12px 0 0', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          {jobs.map((job, idx) => {
+            const done = job.status === 'COMPLETED';
+            const started = Boolean(job.started_at) || job.status === 'IN_PROGRESS';
+            const busy = busyJob === job.job_id;
+            const label = `Visit ${job.occurrence_index || idx + 1} – ${formatDay(job.occurrence_date)}`;
+            return (
+              <li key={job.job_id || idx} className="content-box visit-row" data-testid={`visit-row-${job.job_id}`}
+                style={{ padding: '12px 16px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                  <div>
+                    <strong>{label}</strong>
+                    <div className="micro-text">
+                      {done ? 'Completed' : started ? 'In progress' : 'Not started'}
+                      {job.worker_name ? ` · ${job.worker_name}` : ''}
+                    </div>
+                  </div>
+                  {!done && (
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      {!started && (
+                        <button type="button" className="button-secondary btn-visit-start" disabled={Boolean(busyJob)}
+                          onClick={() => act(job, 'start')} aria-label={`Start ${label}`}>
+                          {busy ? 'Starting…' : 'Start Visit'}
+                        </button>
+                      )}
+                      <button type="button" className="button-primary btn-visit-complete" disabled={Boolean(busyJob)}
+                        onClick={() => act(job, 'complete')} aria-label={`Complete ${label}`}>
+                        {busy ? 'Saving…' : 'Complete Visit'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {!done && (
+                  <div style={{ marginTop: '8px' }}>
+                    <label className="micro-text" htmlFor={`visit-notes-${job.job_id}`}>Visit notes (optional)</label>
+                    <textarea id={`visit-notes-${job.job_id}`} rows="2" maxLength={500}
+                      value={notes[job.job_id] || ''}
+                      onChange={(e) => setNotes((prev) => ({ ...prev, [job.job_id]: e.target.value }))}
+                      style={{ width: '100%', marginTop: '4px' }} />
+                  </div>
+                )}
+                {done && job.visit_notes && <p className="micro-text" style={{ marginTop: '6px' }}>Notes: {job.visit_notes}</p>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+};
+
+export default VisitExecutionPanel;

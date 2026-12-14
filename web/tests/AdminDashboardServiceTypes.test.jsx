@@ -125,6 +125,9 @@ const openRequestList = async () => {
 const getSheetRows = name => xlsxState.sheets.find(sheet => sheet.name === name)?.sheet.rows;
 
 const openNewVisit = async () => {
+  // R2 (B2): "+ New Visit" is hidden for the pilot unless the build flag is exactly
+  // "true"; these tests exercise the existing modal behavior behind that flag.
+  vi.stubEnv('VITE_ADMIN_CREATED_BOOKINGS', 'true');
   await renderDashboard();
   fireEvent.click(screen.getByRole('button', { name: '+ New Visit' }));
   return screen.getByRole('heading', { name: 'Create Visit for Client' }).closest('.modal-content');
@@ -157,6 +160,7 @@ describe('AdminDashboard service-type behavior', () => {
   };
 
   beforeEach(() => {
+    vi.unstubAllEnvs();
     xlsxState.sheets = [];
     getSession.mockResolvedValue(mockSession);
     getEffectiveRole.mockReturnValue('owner');
@@ -554,5 +558,11 @@ describe('AdminDashboard service-type behavior', () => {
 
     const rawRows = getSheetRows('All Requests');
     expect(rawRows.map(row => row['Service Type'])).toEqual(shortCases.map(([input]) => input || ''));
+  });
+
+  it('R2 (B2): hides "+ New Visit" for the pilot unless the build flag is exactly "true"', async () => {
+    vi.stubEnv('VITE_ADMIN_CREATED_BOOKINGS', 'TRUE');
+    await renderDashboard();
+    expect(screen.queryByRole('button', { name: '+ New Visit' })).not.toBeInTheDocument();
   });
 });
