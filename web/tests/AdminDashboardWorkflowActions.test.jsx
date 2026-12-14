@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AdminDashboard from '../src/components/AdminDashboard';
 import { getEffectiveRole, getSession } from '../src/api/auth';
@@ -13,7 +13,8 @@ import {
   getTenantInfo,
   initiateGoogleAuth,
   performAdminAction,
-  reviewRequest
+  reviewRequest,
+  verifyClientMeetGreet
 } from '../src/api/client';
 import {
   describeGuidedWorkflowAction,
@@ -63,7 +64,8 @@ vi.mock('../src/api/client', () => ({
   getExportData: vi.fn(),
   createAdminBooking: vi.fn(),
   listAdminClientPets: vi.fn(),
-  getTenantInfo: vi.fn()
+  getTenantInfo: vi.fn(),
+  verifyClientMeetGreet: vi.fn()
 }));
 
 window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -638,6 +640,39 @@ describe('AdminDashboard E1 and E2 workflow handoffs', () => {
       'APPROVED',
       ''
     ));
+  });
+
+  it('R2: an approval blocked for Meet & Greet offers a client-level verify, then the booking can be approved', async () => {
+    const request = makeBooking('PENDING_REVIEW');
+    await renderRequestList(request);
+    verifyClientMeetGreet.mockResolvedValue({ meet_and_greet_completed: true });
+    reviewRequest.mockRejectedValueOnce(Object.assign(
+      new Error("The client's Meet & Greet must be marked completed before this booking can be approved."),
+      { status: 409, code: 'APPROVAL_BLOCKED_MEET_GREET' }
+    ));
+    fireEvent.click(screen.getByRole('button', { name: /Actions for Workflow Pet/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    const prompt = await screen.findByTestId('mg-prompt');
+    expect(verifyClientMeetGreet).not.toHaveBeenCalled();
+    fireEvent.click(within(prompt).getByRole('button', { name: /Yes, mark Meet & Greet completed/ }));
+    await waitFor(() => expect(verifyClientMeetGreet).toHaveBeenCalledWith('client-1'));
+    // Client-level only: the booking's status is never sent through VERIFY_MEET_GREET.
+    expect(reviewRequest.mock.calls.some(args => args[2] === 'VERIFY_MEET_GREET')).toBe(false);
+    await waitFor(() => expect(screen.queryByTestId('mg-prompt')).not.toBeInTheDocument());
+  });
+
+  it('R2: a quote block shows the message but no Meet & Greet prompt', async () => {
+    const request = makeBooking('PENDING_REVIEW');
+    await renderRequestList(request);
+    reviewRequest.mockRejectedValueOnce(Object.assign(
+      new Error('The client must accept the current quote (above $0) before this booking can be approved.'),
+      { status: 409, code: 'APPROVAL_BLOCKED_QUOTE' }
+    ));
+    fireEvent.click(screen.getByRole('button', { name: /Actions for Workflow Pet/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(await screen.findByText(/must accept the current quote/)).toBeInTheDocument();
+    expect(screen.queryByTestId('mg-prompt')).not.toBeInTheDocument();
+    expect(verifyClientMeetGreet).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -97,6 +97,9 @@ const IntakeForm = () => {
   // Workstream 1: authenticated client's existing pets (client-safe endpoint).
   const [clientPets, setClientPets] = useState([]);
   const [isClient, setIsClient] = useState(false);
+  // R2: true once the session check finished, so the "sign in first" guidance is
+  // shown only to visitors who are really signed out (no flash for clients).
+  const [sessionChecked, setSessionChecked] = useState(false);
   // B6-C2: existing-pet selection is a build-time, off-by-default
   // release-compatibility switch (NOT a security boundary).
   const existingPetSelectionEnabled = isExistingPetSelectionEnabled();
@@ -110,6 +113,7 @@ const IntakeForm = () => {
 
   useEffect(() => {
     getSession().then(s => {
+      setSessionChecked(true);
       if (s && getEffectiveRole(s) === 'client') {
         setIsClient(true);
         setFormData(prev => ({
@@ -129,7 +133,7 @@ const IntakeForm = () => {
             .catch(() => setClientPets([]));
         }
       }
-    }).catch(() => {});
+    }).catch(() => { setSessionChecked(true); });
     
     // Release 2: Load staff options for preferred sitter dropdown.
     // Uses a sanitized public endpoint that only returns display names.
@@ -423,6 +427,19 @@ const IntakeForm = () => {
             <h1 style={{ marginTop: '16px', fontSize: '2.5rem' }}>Let's get started</h1>
             <p className="subtitle" style={{ color: 'var(--text-muted)', marginTop: '12px' }}>
               Complete these 3 quick steps to request care for your pets.
+            </p>
+          </div>
+        )}
+
+        {/* R2: a signed-out existing client would otherwise create a new-customer
+            request that their own account can't see. */}
+        {step < 4 && sessionChecked && !isClient && (
+          <div className="card signin-first-notice" role="note" data-testid="signin-first-notice"
+            style={{ padding: '16px 20px', marginBottom: '24px', borderLeft: '4px solid var(--primary)' }}>
+            <strong>Already a Togs &amp; Dogs client?</strong>
+            <p style={{ margin: '6px 0 0' }}>
+              Please <a href="/my-bookings?next=/book">sign in first</a> so this request goes straight to your account.
+              New to Togs &amp; Dogs? Just fill in the form below.
             </p>
           </div>
         )}

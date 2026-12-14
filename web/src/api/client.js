@@ -31,6 +31,8 @@ export const request = async (path, method = 'GET', data = null, isProtected = f
     // WEB-CANCEL-1: keep the HTTP status on the error (message unchanged for all callers).
     const err = new Error(errorMessage);
     err.status = response.status;
+    // R2: keep the server's machine-readable code (e.g. APPROVAL_BLOCKED_MEET_GREET).
+    if (typeof errorData.code === 'string') err.code = errorData.code;
     throw err;
   }
   
@@ -59,6 +61,23 @@ export const submitClientRequest = (data) => request(API_PATHS.client.submitRequ
 export const getClientPets = () => request(API_PATHS.client.getPets, 'GET', null, true);
 export const updateClientPet = (petId, data) => request(buildPath(API_PATHS.client.updatePet, { petId }), 'PUT', data, true);
 
+// R2: client quote view and accept/decline (deployed OPS-3A.2 routes). The server
+// resolves the client from the session; no client_id is ever sent. Accept/decline
+// carry only the revision the client saw, so a changed quote returns 409.
+export const getClientQuote = (requestId) =>
+  request(buildPath(API_PATHS.client.getQuote, { requestId }), 'GET', null, true);
+
+export const acceptClientQuote = (requestId, expectedRevision) =>
+  request(buildPath(API_PATHS.client.acceptQuote, { requestId }), 'POST',
+    { expected_revision: expectedRevision }, true);
+
+export const declineClientQuote = (requestId, expectedRevision, declineReason) => {
+  const body = { expected_revision: expectedRevision };
+  const trimmed = typeof declineReason === 'string' ? declineReason.trim() : '';
+  if (trimmed) body.decline_reason = trimmed;
+  return request(buildPath(API_PATHS.client.declineQuote, { requestId }), 'POST', body, true);
+};
+
 // Protected Admin Calls
 export const getAdminRequests = (status = 'PENDING_REVIEW', startKey = null, timeframe = null) => {
   let url = `${API_PATHS.admin.getRequests}?status=${status}`;
@@ -75,6 +94,23 @@ export const reviewRequest = (requestId, clientId, status, reason = "") =>
     status, 
     reason 
   }, true);
+
+// R2: client-level Meet & Greet verification (no request_id). Marks only the client
+// profile; the booking's status is not changed.
+export const verifyClientMeetGreet = (clientId) =>
+  request(API_PATHS.admin.review, 'POST', { client_id: clientId, status: 'VERIFY_MEET_GREET' }, true);
+
+// R2: visit Start / Complete for one exact visit. Staff may act only on visits
+// assigned to them (enforced by the server).
+export const startJob = (jobId, requestId) =>
+  request(API_PATHS.admin.jobStart, 'POST', { job_id: jobId, request_id: requestId }, true);
+
+export const completeJob = (jobId, requestId, visitNotes = '') => {
+  const body = { job_id: jobId, request_id: requestId };
+  const notes = typeof visitNotes === 'string' ? visitNotes.trim() : '';
+  if (notes) body.visit_notes = notes;
+  return request(API_PATHS.admin.jobComplete, 'POST', body, true);
+};
 
 export const assignWorker = (jobId, reqId, clientId, workerId, workerName) => 
   request(API_PATHS.admin.assign, 'POST', { 

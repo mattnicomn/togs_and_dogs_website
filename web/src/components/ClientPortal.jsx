@@ -1,7 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { getSession, signIn, getEffectiveRole } from '../api/auth';
+import { getSession, getEffectiveRole } from '../api/auth';
 import { getClientRequests, requestCancellation } from '../api/client';
 import UserProfile from './UserProfile';
+import ClientLogin from './ClientLogin';
+import ClientQuotePanel from './ClientQuotePanel';
+
+// R2: request statuses whose booking can carry a client-visible quote.
+const QUOTE_VISIBLE_STATUSES = ['QUOTE_SENT', 'QUOTED'];
+const LOAD_FAILED_MESSAGE = "We couldn't load your bookings. Please check your connection and try again.";
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels.js';
 import { REQUEST_STATUSES } from '../generated/contracts.js';
 import { deriveTenantPresentation, NEUTRAL_PLATFORM_PRESENTATION } from '../utils/tenantPresentation';
@@ -144,8 +150,9 @@ const ClientPortal = () => {
   const [session, setSession] = useState(null);
   const [, setUserRole] = useState(null);
   const [tenantInfo] = useState(null);
-  const [loginData, setLoginData] = useState({ email: '', password: '' });
   const [error, setError] = useState(null);
+  // R2: a failed load is its own state, never shown as "No bookings yet".
+  const [loadFailed, setLoadFailed] = useState(false);
 
   const tenantPresentation = deriveTenantPresentation(tenantInfo);
 
@@ -153,6 +160,7 @@ const ClientPortal = () => {
     if (!activeSession) return;
     try {
       setLoading(true);
+      setLoadFailed(false);
       const data = await getClientRequests(); 
       if (data.message === "No local profile linked") {
         setRequests([]);
@@ -168,6 +176,11 @@ const ClientPortal = () => {
       }
     } catch (err) {
       console.error("Fetch failed", err);
+      setRequests([]);
+      setLoadFailed(true);
+      setError(err?.status === 401
+        ? "Your session has ended. Please sign in again."
+        : LOAD_FAILED_MESSAGE);
     } finally {
       setLoading(false);
     }
@@ -247,8 +260,8 @@ const ClientPortal = () => {
       // acceptance / accepted / declined / payment due / not required — canonical quote
       // state is shown only on a surface that fetches GET /client/quotes/{requestId}.
       'QUOTE_NEEDED': { label: 'In Review', msg: 'Your request is being reviewed. Open the request for the latest details.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
-      'QUOTE_SENT': { label: 'In Review', msg: 'Your request is being reviewed. Open the request for the latest details.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
-      'QUOTED': { label: 'In Review', msg: 'Your request is being reviewed. Open the request for the latest details.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
+      'QUOTE_SENT': { label: 'In Review', msg: 'Your request is being reviewed. See the details below.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
+      'QUOTED': { label: 'In Review', msg: 'Your request is being reviewed. See the details below.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
       'APPROVED': { label: statusMap.APPROVED?.label || 'Approved', msg: 'Your request has been approved. Ryan will follow up to confirm final scheduling details.', color: '#4a7c59', bg: 'rgba(74, 124, 89, 0.1)' },
       'BOOKED': { label: statusMap.APPROVED?.label || 'Approved', msg: 'Your request has been approved. Ryan will follow up to confirm final scheduling details.', color: '#4a7c59', bg: 'rgba(74, 124, 89, 0.1)' },
       'ASSIGNED': { label: 'Scheduled', msg: 'Your visit is scheduled.', color: '#2b6cb0', bg: 'rgba(43, 108, 176, 0.1)' },
@@ -269,58 +282,29 @@ const ClientPortal = () => {
 
   if (!session) {
     return (
-      <div className="card login-card" style={{ maxWidth: '400px', margin: '80px auto', padding: '40px' }}>
-        <h2 style={{ textAlign: 'center', marginBottom: '12px' }}>Client Login</h2>
-        {error && <p style={{ color: 'red', textAlign: 'center', marginBottom: '16px' }}>{error}</p>}
-        <p style={{ textAlign: 'center', color: 'var(--text-muted)', marginBottom: '32px' }}>Sign in to manage your bookings.</p>
-
-        <form onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            setLoading(true);
-            await signIn(loginData.email, loginData.password);
-            const s = await getSession();
-            const role = getEffectiveRole(s);
-            if (['owner', 'admin', 'client'].includes(role)) {
-              setSession(s);
-              fetchMyBookings(s);
-            } else {
-              setError("Access denied. Staff members must use the Staff Portal.");
+      <ClientLogin
+        subtitle="Sign in to manage your bookings."
+        externalError={error}
+        onSignedIn={async () => {
+          const s = await getSession();
+          const role = getEffectiveRole(s);
+          if (['owner', 'admin', 'client'].includes(role)) {
+            setError(null);
+            setSession(s);
+            setUserRole(role);
+            // R2: return a client to the booking form when they came from it.
+            // Only the exact in-app path is honored (no open redirect).
+            const next = new URLSearchParams(window.location.search).get('next');
+            if (role === 'client' && next === '/book') {
+              window.location.assign('/book');
+              return;
             }
-          } catch(err) { 
-            alert(err.message); 
-          } finally {
-            setLoading(false);
+            await fetchMyBookings(s, role);
+          } else {
+            setError("Access denied. Staff members must use the Staff Portal.");
           }
-        }}>
-          <div className="field" style={{ marginBottom: '16px' }}>
-            <label>Email Address</label>
-            <input 
-              type="email" 
-              placeholder="alex@example.com" 
-              value={loginData.email} 
-              onChange={e => setLoginData({...loginData, email: e.target.value})} 
-              required 
-              autoComplete="email"
-            />
-          </div>
-          <div className="field" style={{ marginBottom: '24px' }}>
-            <label>Password</label>
-            <input 
-              type="password" 
-              placeholder="••••••••" 
-              value={loginData.password} 
-              onChange={e => setLoginData({...loginData, password: e.target.value})} 
-              required 
-              autoComplete="current-password"
-            />
-          </div>
-
-          <button type="submit" className="button-primary" style={{ width: '100%', padding: '14px' }} disabled={loading}>
-            {loading ? 'Signing in...' : 'Sign In'}
-          </button>
-        </form>
-      </div>
+        }}
+      />
     );
   }
 
@@ -342,7 +326,7 @@ const ClientPortal = () => {
         </div>
       </div>
 
-      {error && (
+      {error && !loadFailed && (
         <div className="card error-card">
           <p className="error-text">{error}</p>
         </div>
@@ -350,8 +334,15 @@ const ClientPortal = () => {
 
       <div className="bookings-list">
         {loading ? (
-          <div className="card loading-card">
+          <div className="card loading-card" role="status" data-testid="bookings-loading">
             <p>Loading your schedule...</p>
+          </div>
+        ) : loadFailed ? (
+          <div className="card error-card" role="alert" data-testid="bookings-load-error">
+            <p className="error-text">{error || LOAD_FAILED_MESSAGE}</p>
+            <button type="button" className="button-secondary" onClick={() => fetchMyBookings(session)}>
+              Try again
+            </button>
           </div>
         ) : (
           requests.length === 0 ? (
@@ -437,6 +428,14 @@ const ClientPortal = () => {
                         <p className="booking-status-msg" style={{ marginTop: '8px' }}>
                           {status.msg}
                         </p>
+                      )}
+
+                      {/* R2: client-visible quote with Accept / Decline. */}
+                      {QUOTE_VISIBLE_STATUSES.includes(String(req.status || '').toUpperCase()) && (req.request_id || req.PK) && (
+                        <ClientQuotePanel
+                          requestId={req.request_id || String(req.PK).replace('REQ#', '')}
+                          onChanged={() => fetchMyBookings(session)}
+                        />
                       )}
 
                       {/* D-1: shown only when the server derived cancellation_denied === true

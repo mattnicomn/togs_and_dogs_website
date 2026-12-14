@@ -2,8 +2,10 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { signIn, forgotPassword, confirmForgotPassword, getSession, getEffectiveRole } from '../api/auth';
 
-import { getAdminRequests, getAdminRequest, reviewRequest, assignWorker, getGoogleStatus, initiateGoogleAuth, getPet, updatePet, createPet, processCancellationDecision, performAdminAction, purgeRecord, purgeRecordsBulk, getStaff, createStaff, updateStaff, disableStaff, onboardStaff, linkCognitoUser, resendInvite, resetStaffPassword, setStaffTempPassword, getClients, createClient, updateClient, onboardClient, resendClientInvite, resetClientPassword, setClientTempPassword, linkClientCognitoUser, getExportData, createAdminBooking, listAdminClientPets, getTenantInfo } from '../api/client';
+import { getAdminRequests, getAdminRequest, reviewRequest, assignWorker, getGoogleStatus, initiateGoogleAuth, getPet, updatePet, createPet, processCancellationDecision, performAdminAction, purgeRecord, purgeRecordsBulk, getStaff, createStaff, updateStaff, disableStaff, onboardStaff, linkCognitoUser, resendInvite, resetStaffPassword, setStaffTempPassword, getClients, createClient, updateClient, onboardClient, resendClientInvite, resetClientPassword, setClientTempPassword, linkClientCognitoUser, getExportData, createAdminBooking, listAdminClientPets, getTenantInfo, verifyClientMeetGreet } from '../api/client';
 import { SERVICE_TYPES } from '../generated/contracts';
+import { isAdminCreatedBookingEnabled } from '../config/featureFlags';
+import { isMeetGreetBlock } from '../utils/approvalErrors';
 import * as XLSX from 'xlsx';
 
 import { getVisibleClients, CLIENT_FILTERS } from '../utils/clientManagement';
@@ -590,6 +592,13 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   const [selectedPet, setSelectedPet] = useState(null);
   const [assigningId, setAssigningId] = useState(null); 
   const [modalError, setModalError] = useState(null);
+  // R2: machine-readable code for the modal error and the in-app confirm for
+  // "Mark Meet & Greet completed".
+  const [modalErrorCode, setModalErrorCode] = useState(null);
+  const [verifyMgConfirm, setVerifyMgConfirm] = useState(false);
+  // R2: Meet & Greet prompt opened when an approval is blocked for a missing
+  // client Meet & Greet (both approval paths use it).
+  const [mgPrompt, setMgPrompt] = useState(null);
   const [notification, setNotification] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkAction, setBulkAction] = useState('');
@@ -2864,6 +2873,8 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
   const submitDecision = async () => {
     setModalError(null);
+    setModalErrorCode(null);
+    setVerifyMgConfirm(false);
     if (!decisionModal) return;
     const { item, type } = decisionModal;
     const { reqId, clientId } = resolveIds(item);
@@ -2884,9 +2895,36 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       
       setDecisionModal(null);
       setAdminNote('');
+      setModalErrorCode(null);
       fetchAllData();
     } catch (err) {
       setModalError(err.message || "An error occurred during review.");
+      setModalErrorCode(err.code || null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // R2: mark a client's Meet & Greet completed. A visit booking's client is
+  // verified at the client level only, so the booking's status is unchanged and it
+  // can still be approved. A new-customer intake keeps the request-level
+  // verification it already used. Returns an error message, or null on success.
+  const verifyMeetGreetFor = async (item) => {
+    const { reqId, clientId } = resolveIds(item);
+    if (!clientId) return "Could not resolve the client for verification.";
+    try {
+      setLoading(true);
+      if (determineWorkflowType(item) === 'VISIT_BOOKING') {
+        await verifyClientMeetGreet(clientId);
+      } else {
+        if (!reqId) return "Could not resolve IDs for verification.";
+        await reviewRequest(reqId, clientId, 'VERIFY_MEET_GREET');
+      }
+      showNotification("Meet & Greet marked as completed. You can approve the booking now.", "success");
+      fetchAllData();
+      return null;
+    } catch (err) {
+      return "Failed to mark the Meet & Greet completed: " + err.message;
     } finally {
       setLoading(false);
     }
@@ -2894,25 +2932,20 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
   const handleQuickVerify = async () => {
     setModalError(null);
+    setModalErrorCode(null);
+    setVerifyMgConfirm(false);
     if (!decisionModal) return;
-    const { item } = decisionModal;
-    const { reqId, clientId } = resolveIds(item);
+    const problem = await verifyMeetGreetFor(decisionModal.item);
+    if (problem) setModalError(problem);
+  };
 
-    if (!reqId || !clientId) {
-      setModalError("Could not resolve IDs for verification.");
-      return;
-    }
-
-    setModalError(null);
-    try {
-      setLoading(true);
-      await reviewRequest(reqId, clientId, 'VERIFY_MEET_GREET');
-      showNotification("Meet & Greet marked as completed!", "success");
-      fetchAllData();
-    } catch (err) {
-      setModalError("Failed to verify M&G: " + err.message);
-    } finally {
-      setLoading(false);
+  const confirmMgPrompt = async () => {
+    if (!mgPrompt) return;
+    const problem = await verifyMeetGreetFor(mgPrompt.item);
+    if (problem) {
+      setMgPrompt(prev => (prev ? { ...prev, message: problem } : prev));
+    } else {
+      setMgPrompt(null);
     }
   };
 
@@ -3048,6 +3081,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     } catch (err) {
       console.error("Action failed:", err);
       showNotification("Action failed: " + err.message, "error");
+      if (isMeetGreetBlock(err.code, err.message)) {
+        setMgPrompt({ item: req, message: err.message });
+      }
     } finally {
       setLoading(false);
     }
@@ -3548,6 +3584,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     } catch (err) {
       console.error('Action failed:', err);
       showNotification('Action failed: ' + err.message, 'error');
+      if (isMeetGreetBlock(err.code, err.message)) {
+        setMgPrompt({ item, message: err.message });
+      }
     } finally {
       approvalSchedulerHandoffRef.current = false;
       setLoading(false);
@@ -4452,7 +4491,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
           </nav>
         </div>
         <div className="header-right">
-          {capabilities.canManageClients && (
+          {capabilities.canManageClients && isAdminCreatedBookingEnabled() && (
             <button 
               className="button-primary" 
               style={{ padding: '8px 16px', fontSize: '0.85rem', borderRadius: '8px', marginRight: '12px' }}
@@ -5871,10 +5910,21 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
             </div>
             
             {modalError && (
-              <div className="modal-error-banner">
-                <p><strong>Error:</strong> {modalError}</p>
-                {modalError.includes("Meet-and-Greet required") && (
-                  <button onClick={handleQuickVerify} className="btn-small success">Mark M&G Completed Now</button>
+              <div className="modal-error-banner" role="alert" data-testid="approval-error-banner">
+                <p><strong>Not approved yet:</strong> {modalError}</p>
+                {isMeetGreetBlock(modalErrorCode, modalError) && !verifyMgConfirm && (
+                  <button type="button" onClick={() => setVerifyMgConfirm(true)} className="btn-small success">
+                    Mark Meet &amp; Greet completed
+                  </button>
+                )}
+                {isMeetGreetBlock(modalErrorCode, modalError) && verifyMgConfirm && (
+                  <div className="verify-mg-confirm" role="group" aria-label="Confirm Meet & Greet">
+                    <p>Confirm the Meet &amp; Greet with {decisionModal.item.client_name || 'this client'} has actually taken place.</p>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button type="button" onClick={handleQuickVerify} className="btn-small success">Yes, it&apos;s done</button>
+                      <button type="button" onClick={() => setVerifyMgConfirm(false)} className="btn-small btn-secondary">Cancel</button>
+                    </div>
+                  </div>
                 )}
               </div>
             )}
@@ -6473,6 +6523,32 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                 disabled={loading}
               >
                 {loading ? 'Preparing Backup...' : 'Confirm & Download'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* R2: Meet & Greet needed before approval */}
+      {mgPrompt && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="mg-prompt-title">
+          <div className="modal-content card" style={{ maxWidth: '480px' }} data-testid="mg-prompt">
+            <div className="modal-header">
+              <h2 className="modal-title" id="mg-prompt-title">Meet &amp; Greet needed</h2>
+              <button className="btn-close" onClick={() => setMgPrompt(null)} aria-label="Close dialog">×</button>
+            </div>
+            <div className="modal-body" style={{ padding: '24px' }}>
+              <p>{mgPrompt.message}</p>
+              <p style={{ marginTop: '12px' }}>
+                Has the Meet &amp; Greet with {mgPrompt.item?.client_name || 'this client'} actually taken place?
+                Marking it completed records it on the client&apos;s profile. The booking itself is not changed,
+                so you can approve it afterwards.
+              </p>
+            </div>
+            <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
+              <button type="button" className="btn-secondary" onClick={() => setMgPrompt(null)}>Not yet</button>
+              <button type="button" className="btn-small success" onClick={confirmMgPrompt}>
+                Yes, mark Meet &amp; Greet completed
               </button>
             </div>
           </div>

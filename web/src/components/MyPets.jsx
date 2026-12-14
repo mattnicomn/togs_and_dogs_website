@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { getSession, signIn, getEffectiveRole } from '../api/auth';
+import { getSession, getEffectiveRole } from '../api/auth';
+import ClientLogin from './ClientLogin';
 import { getClientPets, updateClientPet } from '../api/client';
 import UserProfile from './UserProfile';
 import { sanitizePetsList } from '../utils/petHelpers';
@@ -14,7 +15,6 @@ const MyPets = () => {
   const [saving, setSaving] = useState(false);
   const [session, setSession] = useState(null);
   const [userRole, setUserRole] = useState(null);
-  const [loginData, setLoginData] = useState({ email: '', password: '' });
   const [error, setError] = useState(null);
   const [apiError, setApiError] = useState(null);
   const [notification, setNotification] = useState(null);
@@ -249,16 +249,12 @@ const MyPets = () => {
 
   if (!session) {
     return (
-      <div className="card login-card" style={{ maxWidth: '400px', margin: '80px auto', padding: '40px' }}>
-        <h2 style={{ textAlign: 'center', marginBottom: '12px' }}>Client Login</h2>
-        {error && <p style={{ color: 'red', textAlign: 'center', marginBottom: '16px' }}>{error}</p>}
-        <p style={{ textAlign: 'center', color: 'var(--text-muted)', marginBottom: '32px' }}>Sign in to view your pets.</p>
-
-        <form onSubmit={async (e) => {
-          e.preventDefault();
+      <ClientLogin
+        subtitle="Sign in to view your pets."
+        externalError={error}
+        onSignedIn={async () => {
+          setLoading(true);
           try {
-            setLoading(true);
-            await signIn(loginData.email, loginData.password);
             const s = await getSession();
             const role = getEffectiveRole(s);
             if (['owner', 'admin', 'client'].includes(role)) {
@@ -279,40 +275,13 @@ const MyPets = () => {
             } else {
               setError("Access denied. Staff members must use the Staff Portal.");
             }
-          } catch(err) {
-            alert(err.message);
+          } catch (err) {
+            setError(err?.message || "We couldn't load your pets. Please try again.");
           } finally {
             setLoading(false);
           }
-        }}>
-          <div className="field" style={{ marginBottom: '16px' }}>
-            <label>Email Address</label>
-            <input
-              type="email"
-              placeholder="alex@example.com"
-              value={loginData.email}
-              onChange={e => setLoginData({...loginData, email: e.target.value})}
-              required
-              autoComplete="email"
-            />
-          </div>
-          <div className="field" style={{ marginBottom: '24px' }}>
-            <label>Password</label>
-            <input
-              type="password"
-              placeholder="••••••••"
-              value={loginData.password}
-              onChange={e => setLoginData({...loginData, password: e.target.value})}
-              required
-              autoComplete="current-password"
-            />
-          </div>
-
-          <button type="submit" className="button-primary" style={{ width: '100%', padding: '14px' }} disabled={loading}>
-            {loading ? 'Signing in...' : 'Sign In'}
-          </button>
-        </form>
-      </div>
+        }}
+      />
     );
   }
 

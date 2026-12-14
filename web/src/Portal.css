@@ -829,3 +829,92 @@
   to { transform: translateX(0); opacity: 1; }
 }
 
+/* R2: client sign-in links, quote panel and visit Start/Complete (existing tokens only) */
+.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.client-quote-panel {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-muted);
+}
+
+.client-quote-panel .quote-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.client-quote-panel .quote-amount {
+  font-size: 1.4rem;
+  font-weight: 700;
+  margin: 8px 0 4px;
+}
+
+.client-quote-panel .quote-muted {
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  margin: 4px 0;
+}
+
+.client-quote-panel .quote-note {
+  margin: 8px 0;
+  white-space: pre-wrap;
+}
+
+.client-quote-panel .quote-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.client-quote-panel .quote-confirm textarea {
+  width: 100%;
+  margin-top: 4px;
+}
+
+.quote-chip {
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.quote-message,
+.visit-message {
+  margin: 10px 0 0;
+  font-weight: 600;
+}
+
+.quote-message--error,
+.visit-message--error {
+  color: var(--warning-color, #c0392b);
+}
+
+.btn-visit-start,
+.btn-visit-complete {
+  min-height: 44px;
+  padding: 10px 18px;
+}
+
+@media (max-width: 480px) {
+  .client-quote-panel .quote-actions button,
+  .visit-row button {
+    width: 100%;
+  }
+}
