@@ -4,6 +4,7 @@ import { getSession, getEffectiveRole } from './api/auth';
 import { getTenantInfo } from './api/client';
 import { shouldExposePlatformAdminNavigation } from './utils/tenantContext';
 import PortalGateway from './components/PortalGateway';
+import Home from './components/Home';
 import About from './components/About';
 import Services from './components/Services';
 import IntakeForm from './components/IntakeForm';
@@ -265,13 +266,13 @@ export function AppContent() {
           >
             <div className="logo">
               {isAdminRoute 
-                ? `${tenantInfo?.display_name || "Pet Care Admin"}: A Pet Business Platform` 
-                : "Tog&Dogs"}
+                ? (tenantInfo?.display_name ? `${tenantInfo.display_name}: A Pet Business Platform` : "Togs & Dogs Staff Portal")
+                : "Togs & Dogs"}
             </div>
           </Link>
           {/* Desktop Navigation */}
           <nav className="main-nav desktop-only">
-            {!isTenantRoute && <Link to="/" className="nav-link">Portal</Link>}
+            {!isTenantRoute && <Link to="/services" className="nav-link">Services</Link>}
             {!isTenantRoute && hasClientSession && <Link to="/my-pets" className="nav-link">My Pets</Link>}
             {!isTenantRoute && <Link to="/my-bookings" className="nav-link">My Bookings</Link>}
             {shouldExposePlatformAdminNavigation(isTenantRoute, isPlatformAdmin) && (
@@ -324,7 +325,8 @@ export function AppContent() {
               </button>
             </div>
             <div className="mobile-drawer-links">
-              {!isTenantRoute && <Link to="/" className="drawer-link" onClick={() => setIsMobileMenuOpen(false)}>Portal</Link>}
+              {!isTenantRoute && <Link to="/" className="drawer-link" onClick={() => setIsMobileMenuOpen(false)}>Home</Link>}
+              {!isTenantRoute && <Link to="/services" className="drawer-link" onClick={() => setIsMobileMenuOpen(false)}>Services</Link>}
               {!isTenantRoute && hasClientSession && <Link to="/my-pets" className="drawer-link" onClick={() => setIsMobileMenuOpen(false)}>My Pets</Link>}
               {!isTenantRoute && <Link to="/my-bookings" className="drawer-link" onClick={() => setIsMobileMenuOpen(false)}>My Bookings</Link>}
               {shouldExposePlatformAdminNavigation(isTenantRoute, isPlatformAdmin) && (
@@ -345,7 +347,8 @@ export function AppContent() {
 
       <main className="content-area">
         <Routes>
-          <Route path="/" element={<PortalGateway />} />
+          <Route path="/" element={<Home />} />
+          <Route path="/portal" element={<PortalGateway />} />
           <Route path="/about" element={<About />} />
           <Route path="/services" element={<Services />} />
           <Route path="/book" element={<IntakeForm />} />
@@ -387,7 +390,7 @@ export function AppContent() {
               <div className="container">
                 <h2>404 - Page Not Found</h2>
                 <p>We couldn't find the page you're looking for.</p>
-                <Link to="/" className="button-primary" style={{ marginTop: '24px' }}>Back to Portal</Link>
+                <Link to="/" className="button-primary" style={{ marginTop: '24px' }}>Back to Home</Link>
               </div>
             </div>
           } />
@@ -398,7 +401,7 @@ export function AppContent() {
         {isAdminRoute ? (
           <div className="footer-bottom">
             <div className="container" style={{ display: 'flex', justifyContent: 'space-between', width: '100%', flexWrap: 'wrap', gap: '16px' }}>
-              <p>&copy; 2026 {tenantInfo?.display_name || "Pet Care Admin"}. Powered by usmissionhero.</p>
+              <p>&copy; 2026 {tenantInfo?.display_name || "Togs & Dogs"}. Powered by US Mission Hero.</p>
               <div className="legal-links" style={{ display: 'flex', gap: '24px' }}>
                 <Link to="/privacy" style={{ color: 'inherit', textDecoration: 'none' }}>Privacy Policy</Link>
                 <Link to="/terms" style={{ color: 'inherit', textDecoration: 'none' }}>Terms of Service</Link>
@@ -409,33 +412,28 @@ export function AppContent() {
           <>
             <div className="footer-content">
               <div className="footer-brand">
-                <div className="logo">Tog&Dogs</div>
-                <p>Premium, local pet care services providing peace of mind for you and personalized attention for your pets.</p>
-                <div className="footer-badges">
-                  <span className="badge">Pet Tech CPR Certified</span>
-                  <span className="badge">First-Aid Trained</span>
-                </div>
+                <div className="logo">Togs &amp; Dogs</div>
+                <p>Local pet sitting and dog walking.</p>
                 <div className="usmh-attribution" style={{ marginTop: '24px', fontSize: '0.8rem', opacity: 0.7, display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <img src={usmhLogo} alt="US Mission Hero logo" style={{ height: '24px', width: 'auto', objectFit: 'contain' }} />
                   <span>Powered by <strong>US Mission Hero</strong></span>
                 </div>
               </div>
               <div className="footer-links">
-                <h4>Portal</h4>
-                <Link to="/my-bookings">Client Login</Link>
+                <h4>Clients</h4>
+                <Link to="/my-bookings">Client Sign In</Link>
                 <Link to="/book">Request Care</Link>
                 <Link to="/admin">Staff Portal</Link>
               </div>
               <div className="footer-links">
-                <h4>External</h4>
-                <a href="https://toganddogs.com">Main Website</a>
+                <h4>About</h4>
                 <Link to="/about">About Us</Link>
-                <Link to="/services">Services List</Link>
+                <Link to="/services">Services</Link>
               </div>
             </div>
             <div className="footer-bottom">
               <div className="container" style={{ display: 'flex', justifyContent: 'space-between', width: '100%', flexWrap: 'wrap', gap: '16px' }}>
-                <p>&copy; 2026 Tog and Dogs Pet Sitting Services</p>
+                <p>&copy; 2026 Togs &amp; Dogs</p>
                 <div className="legal-links" style={{ display: 'flex', gap: '24px' }}>
                   <Link to="/privacy" style={{ color: 'inherit', textDecoration: 'none' }}>Privacy Policy</Link>
                   <Link to="/terms" style={{ color: 'inherit', textDecoration: 'none' }}>Terms of Service</Link>

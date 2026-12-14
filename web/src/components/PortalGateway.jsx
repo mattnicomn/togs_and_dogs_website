@@ -8,15 +8,13 @@ const PortalGateway = () => {
     <div className="portal-gateway-container">
       <div className="gateway-card card">
         <header className="gateway-header">
-          <div className="gateway-logo">Pet Care Portal</div>
-          <h1>Client Portal</h1>
-          <p className="gateway-tagline">Premium Care for Your Best Friend</p>
+          <div className="gateway-logo">Togs &amp; Dogs</div>
+          <h1>Sign in or request care</h1>
         </header>
 
         <div className="gateway-content">
           <p className="welcome-text">
-            Welcome to the pet care client operations platform.
-            Request services, manage your pet's profile, and view your booking schedule all in one place.
+            Request care for your pets, see your bookings and quotes, and keep your pets&apos; details up to date.
           </p>
 
           <div className="gateway-actions">
@@ -32,7 +30,7 @@ const PortalGateway = () => {
               <span className="icon">👤</span>
               <div className="btn-label">
                 <strong>My Bookings</strong>
-                <span>View schedule & client portal</span>
+                <span>Bookings, quotes and pets</span>
               </div>
             </Link>
 
@@ -40,7 +38,7 @@ const PortalGateway = () => {
               <span className="icon">🔒</span>
               <div className="btn-label">
                 <strong>Staff Portal</strong>
-                <span>Internal operational tools</span>
+                <span>For the Togs &amp; Dogs team</span>
               </div>
             </Link>
 
@@ -48,8 +46,8 @@ const PortalGateway = () => {
         </div>
 
         <footer className="gateway-footer">
-          <a href="https://toganddogs.com" className="external-link">
-            ← Back to Main Website
+          <a href="/" className="external-link">
+            ← Back to Home
           </a>
           <div className="powered-by" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', marginTop: '12px' }}>
             <img src={usmhLogo} alt="US Mission Hero logo" style={{ height: '32px', width: 'auto', objectFit: 'contain' }} />

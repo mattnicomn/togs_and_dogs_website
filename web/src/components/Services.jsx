@@ -7,27 +7,18 @@ const Services = () => {
     <div className="services-page">
       <section className="section">
         <div className="container">
-          <span className="badge">Our Expertise</span>
-          <h1>Comprehensive Pet Care</h1>
+          <span className="badge">Services</span>
+          <h1>Pet care from {siteContent.brandName}</h1>
           <p className="subtitle" style={{ maxWidth: '600px', margin: '24px auto' }}>
-            {siteContent.brandName} offers a variety of services to meet the unique needs of your pets and your schedule.
+            Request any of these services and we will get back to you.
           </p>
 
           <div className="grid grid-3" style={{ marginTop: '64px' }}>
             {siteContent.services.map((service) => (
               <div key={service.id} className="card service-detail-card">
-                <div className="media-placeholder">{service.emoji}</div>
+                <div className="media-placeholder" aria-hidden="true">{service.emoji}</div>
                 <h3>{service.title}</h3>
                 <p>{service.description}</p>
-                <div className="price-block">
-                  <span className="price">{service.price}</span>
-                  <span className="unit">{service.unit}</span>
-                </div>
-                <ul className="feature-list">
-                  {service.features.map((feature, idx) => (
-                    <li key={idx}>{feature}</li>
-                  ))}
-                </ul>
               </div>
             ))}
           </div>
@@ -35,31 +26,11 @@ const Services = () => {
       </section>
 
 
-      <section className="section" style={{ background: 'var(--bg-muted)' }}>
-        <div className="container">
-          <h2>Trust & Safety</h2>
-          <div className="grid grid-2" style={{ textAlign: 'left', marginTop: '48px' }}>
-            <div>
-              <h4>CPR & First Aid Aware</h4>
-              <p style={{ color: 'var(--text-muted)', marginTop: '12px' }}>
-                We prioritize pet safety and are trained to handle common pet emergencies and first aid situations.
-              </p>
-            </div>
-            <div>
-              <h4>Fully Insured & Bonded</h4>
-              <p style={{ color: 'var(--text-muted)', marginTop: '12px' }}>
-                We carry comprehensive liability insurance and bonding for your absolute peace of mind.
-              </p>
-            </div>
-          </div>
-        </div>
-      </section>
-
       <section className="section">
         <div className="container">
           <h2>Ready to book?</h2>
-          <p style={{ marginTop: '16px', color: 'var(--text-muted)' }}>Join hundreds of happy pets in our local community.</p>
-          <Link to="/book" className="button-primary" style={{ marginTop: '32px' }}>Request Your Meet & Greet</Link>
+          <p style={{ marginTop: '16px', color: 'var(--text-muted)' }}>New clients start with a Meet &amp; Greet.</p>
+          <Link to="/book" className="button-primary" style={{ marginTop: '32px' }}>Request Care</Link>
         </div>
       </section>
 
