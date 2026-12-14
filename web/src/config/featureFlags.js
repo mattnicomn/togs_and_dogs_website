@@ -14,3 +14,13 @@
 // and deployed.
 export const isExistingPetSelectionEnabled = () =>
   import.meta.env.VITE_W1_EXISTING_PET_SELECTION === 'true';
+
+// VITE_ADMIN_CREATED_BOOKINGS — the owner "+ New Visit" (Create Visit for Client)
+// control. OFF unless exactly "true" (pilot decision B2, 2026-12-14).
+//
+// Hiding the control is NOT a security fix. The admin-created booking API on the
+// intake Lambda still creates bookings as APPROVED without the R1 approval gate;
+// that backend bypass stays documented as unresolved until an intake release is
+// authorized (it is coupled to W1, which stays inactive).
+export const isAdminCreatedBookingEnabled = () =>
+  import.meta.env.VITE_ADMIN_CREATED_BOOKINGS === 'true';

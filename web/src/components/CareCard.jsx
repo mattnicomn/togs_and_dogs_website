@@ -3,6 +3,8 @@ import '../Portal.css';
 import { createPaymentSession, sendPaymentEmail } from '../api/client';
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels';
 import AdminQuoteEditor from './AdminQuoteEditor';
+import VisitExecutionPanel from './VisitExecutionPanel';
+import { EXECUTABLE_REQUEST_STATUSES } from '../utils/visitExecution';
 
 // Release 12R: the payment amount a card starts with for a given pet prop (unchanged
 // rule: persisted payment cents first, then the legacy quote amount, else blank).
@@ -417,6 +419,11 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
               </div>
             </div>
 
+            {/* R2: per-visit Start / Complete (owner, admin, staff; server-enforced ownership). */}
+            {pet._originItem && EXECUTABLE_REQUEST_STATUSES.includes(String(pet._originItem.status || '').toUpperCase()) && (
+              <VisitExecutionPanel request={pet._originItem} userRole={userRole} />
+            )}
+
             {/* Release 8Z: CareCard Visit Schedule Breakdown */}
             {pet._originItem?.job_completion_summary && (
               <section className="card-section" style={{ marginTop: '24px' }}>
@@ -793,12 +800,13 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
             <section className="card-section">
               <h3>Meet & Greet</h3>
               <div className="content-box">
-                <div style={{ display: 'flex', gap: '20px', alignItems: 'center' }}>
-                  <span className={`status-chip status-chip--${pet.meet_and_greet_completed ? 'ready' : 'urgent'}`}>
-                    {pet.meet_and_greet_completed ? '✓ Completed' : 'Required'}
-                  </span>
-                  {pet.meet_and_greet_scheduled_at && <span className="small-text">Scheduled: {new Date(pet.meet_and_greet_scheduled_at).toLocaleString()}</span>}
-                </div>
+                {/* R2: the Meet & Greet that counts for approval is recorded on the client's
+                    profile, not on this pet record, so no pet-level "Required" badge is shown. */}
+                <p className="small-text" data-testid="carecard-mg-note" style={{ margin: 0 }}>
+                  Meet &amp; Greet is recorded on the client&apos;s profile. If it hasn&apos;t been marked
+                  completed yet, you&apos;ll be asked to confirm it when you approve this booking.
+                </p>
+                {pet.meet_and_greet_scheduled_at && <p className="small-text">Scheduled: {new Date(pet.meet_and_greet_scheduled_at).toLocaleString()}</p>}
               </div>
             </section>
 
@@ -1669,7 +1677,11 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
           {renderTabContent()}
         </div>
 
-        {pet._originItem && (onStatusUpdate || onReviewCancellation) && (() => {
+        {/* R2: status changes are owner/admin only (the server refuses staff). Staff
+            still see the read-only "cancellation pending" notice. */}
+        {pet._originItem && (onStatusUpdate || onReviewCancellation)
+          && (['owner', 'admin'].includes(userRole)
+            || String(pet._originItem?.status || '').toUpperCase() === 'CANCELLATION_REQUESTED') && (() => {
           const originStatus = (pet._originItem?.status || '').toUpperCase();
           const isPendingCancellation = originStatus === 'CANCELLATION_REQUESTED';
           const canDecideCancellation = ['owner', 'admin'].includes(userRole);
