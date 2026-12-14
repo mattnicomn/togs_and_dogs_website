@@ -531,6 +531,20 @@ def handler(event, context):
                             company_id=profile_company_id,
                             updated_by=updated_by
                         )
+                        # R1: a profile created FROM this intake keeps the intake's
+                        # verified, tenant-tagged Meet & Greet (no repeat verification).
+                        # Email-matched existing profiles are never given it.
+                        if profile_result.get('action') == 'created':
+                            from common.client_profile import carry_verified_meet_greet_to_new_profile
+                            carry = carry_verified_meet_greet_to_new_profile(
+                                request_item=request_item,
+                                request_id=request_id,
+                                source_client_id=client_id,
+                                profile_id=profile_result.get('client_profile_id'),
+                                company_id=profile_company_id,
+                                updated_by=updated_by,
+                            )
+                            profile_result['meet_greet_carried'] = carry.get('carried') is True
                     except Exception as profile_err:
                         # FAIL-SAFE: Log but do not block approval
                         print(f"WARNING: [Req:{request_id}] Client profile automation failed: {profile_err}")
