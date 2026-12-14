@@ -271,6 +271,87 @@ def auto_create_or_link_client_profile(request_item, request_id, client_id, comp
     }
 
 
+MEET_GREET_CARRY_SOURCE = 'INTAKE_PROFILE_CREATED'
+
+
+def carry_verified_meet_greet_to_new_profile(request_item, request_id, source_client_id,
+                                             profile_id, company_id, updated_by='system'):
+    """R1: keep a verified intake Meet & Greet on the profile created FROM that intake.
+
+    Runs after a CUSTOMER_INTAKE approval whose profile automation returned
+    ``created``. The linkage is proven by construction, never inferred from name or
+    email: the tenant profile must have been auto-created from this exact request
+    (``auto_created_from``/``source_request_id``) in this tenant. Linked or
+    reactivated existing profiles (email match) are never given the evidence.
+
+    The source ``CLIENT#<submission id>/METADATA`` must be tenant-tagged and
+    completed (the record only ``VERIFY_MEET_GREET`` writes). It is left unchanged.
+    The new ``CLIENT#<profile id>/METADATA`` is only created, never overwritten,
+    and records where the evidence came from; the request gets an audit entry.
+
+    Returns ``{"carried": bool, "reason": str}``. Never raises.
+    """
+    try:
+        if not all(isinstance(v, str) and v for v in (request_id, source_client_id, profile_id, company_id)):
+            return {"carried": False, "reason": "missing identifiers"}
+        if source_client_id == profile_id:
+            return {"carried": False, "reason": "profile id equals submission id"}
+        if not isinstance(request_item, dict):
+            return {"carried": False, "reason": "request missing"}
+        if request_item.get('company_id') != company_id:
+            return {"carried": False, "reason": "request tenant mismatch"}
+        if str(request_item.get('workflow_type') or '').upper() != 'CUSTOMER_INTAKE':
+            return {"carried": False, "reason": "not a stored customer intake"}
+
+        profile = get_item(f"COMPANY#{company_id}", f"CLIENT#{profile_id}") or {}
+        if (not profile or profile.get('deleted_at') or profile.get('company_id') != company_id
+                or profile.get('client_id') != profile_id
+                or profile.get('auto_created') is not True
+                or profile.get('auto_created_from') != request_id
+                or profile.get('source_request_id') != request_id):
+            return {"carried": False, "reason": "profile not created from this intake in this tenant"}
+
+        source = get_item(f"CLIENT#{source_client_id}", "METADATA") or {}
+        if source.get('company_id') != company_id or source.get('meet_and_greet_completed') is not True:
+            return {"carried": False, "reason": "intake meet & greet not verified for this tenant"}
+
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            table.put_item(
+                Item={
+                    'PK': f"CLIENT#{profile_id}", 'SK': 'METADATA',
+                    'entity_type': 'CLIENT', 'company_id': company_id,
+                    'meet_and_greet_completed': True,
+                    'meet_and_greet_source': MEET_GREET_CARRY_SOURCE,
+                    'meet_and_greet_source_client_id': source_client_id,
+                    'meet_and_greet_source_request_id': request_id,
+                    'meet_and_greet_carried_at': now,
+                    'meet_and_greet_carried_by': updated_by,
+                },
+                ConditionExpression="attribute_not_exists(PK)",
+            )
+        except Exception as e:
+            code = ((getattr(e, 'response', None) or {}).get('Error') or {}).get('Code')
+            if code == 'ConditionalCheckFailedException':
+                return {"carried": False, "reason": "profile meet & greet record already exists"}
+            raise
+
+        _append_audit_to_request(request_id, source_client_id, {
+            "action": "MEET_GREET_CARRIED_TO_PROFILE",
+            "timestamp": now,
+            "client_profile_id": profile_id,
+            "source_client_id": source_client_id,
+            "source": MEET_GREET_CARRY_SOURCE,
+            "updated_by": updated_by,
+        })
+        print(f"INFO: [AutoProfile] Verified Meet & Greet from CLIENT#{source_client_id} kept on "
+              f"new profile {profile_id} (REQ#{request_id})")
+        return {"carried": True, "reason": "ok"}
+    except Exception as e:
+        print(f"WARNING: [AutoProfile] Meet & Greet carry-over failed for REQ#{request_id}: {e}")
+        return {"carried": False, "reason": "error"}
+
+
 def _update_request_link_status(request_id, client_id, link_status, profile_id, method, timestamp):
     """Updates the REQ record with client profile linkage metadata."""
     try:

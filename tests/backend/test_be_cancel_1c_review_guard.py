@@ -24,7 +24,9 @@ TENANT = 'tog_and_dogs'
 OTHER_TENANT = 'test_tenant_alpha'
 CLIENT = 'client-1'
 ROLES = ['owner', 'admin', 'staff']
-SENSITIVE_FOR_STAFF = {'APPROVED', 'BOOKED', 'DECLINED', 'CANCELLED', 'ARCHIVED', 'DELETED'}
+# R1 (2026-12-14): every /admin/review status change is owner/admin only, so staff
+# are refused with 403 by RBAC before the cancellation guard runs.
+MANAGER_ROLES = ['owner', 'admin']
 
 
 def review_event(body, role='owner', company=TENANT, email='reviewer@example.test'):
@@ -132,7 +134,10 @@ def test_review_cannot_enter_cancellation_state(env, role, current, target):
     env.seed('e1', current, jobs=[('j1', 'ASSIGNED')])
     before, job_before = env.req('e1'), env.job('j1', 'e1')
     res = env.review('e1', target, role=role)
-    assert_conflict(res)
+    if role == 'staff':
+        assert res['statusCode'] == 403      # R1 RBAC applies first
+    else:
+        assert_conflict(res)
     assert_unchanged(env, 'e1', before, jobs=[('j1', job_before)])
 
 
@@ -150,8 +155,8 @@ def test_review_cannot_leave_cancellation_requested(env, role, target):
     before = env.req('l1')
     jobs_before = [(j, env.job(j, 'l1')) for j in ('j1', 'j2')]
     res = env.review('l1', target, role=role, worker_id='staff@example.test')
-    if role == 'staff' and target in SENSITIVE_FOR_STAFF:
-        assert res['statusCode'] == 403      # pre-existing RBAC still applies first
+    if role == 'staff':
+        assert res['statusCode'] == 403      # R1 RBAC applies first
     else:
         assert_conflict(res)
     assert_unchanged(env, 'l1', before, jobs=jobs_before)
@@ -162,7 +167,10 @@ def test_verify_meet_greet_cannot_leave_cancellation_requested(env, role):
     env.seed('v1', 'CANCELLATION_REQUESTED', pet_id='pet-1')
     before = env.req('v1')
     res = env.review('v1', 'VERIFY_MEET_GREET', role=role)
-    assert_conflict(res)
+    if role == 'staff':
+        assert res['statusCode'] == 403      # R1: Meet & Greet verify is owner/admin only
+    else:
+        assert_conflict(res)
     assert env.req('v1') == before
     assert env.table.get_item(Key={'PK': f'CLIENT#{CLIENT}', 'SK': 'METADATA'}).get('Item') is None
 
@@ -171,7 +179,7 @@ def test_verify_meet_greet_cannot_leave_cancellation_requested(env, role):
 # Ordinary review transitions are preserved
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('role', ROLES)
+@pytest.mark.parametrize('role', MANAGER_ROLES)
 def test_ordinary_review_transition_still_works(env, role):
     env.seed('o1', 'PENDING_REVIEW')
     res = env.review('o1', 'QUOTE_NEEDED', role=role)
@@ -196,10 +204,11 @@ def test_ordinary_cancel_from_approved_still_works(env):
     assert env.req('o3')['status'] == 'CANCELLED'
 
 
-def test_ordinary_staff_rbac_unchanged(env):
+@pytest.mark.parametrize('target', ['CANCELLED', 'QUOTE_NEEDED', 'COMPLETED'])
+def test_ordinary_staff_rbac_unchanged(env, target):
     env.seed('o4', 'PENDING_REVIEW')
     before = env.req('o4')
-    res = env.review('o4', 'CANCELLED', role='staff')
+    res = env.review('o4', target, role='staff')
     assert res['statusCode'] == 403
     assert env.req('o4') == before
 
@@ -274,7 +283,7 @@ def test_verify_meet_greet_race_with_cancellation_request_is_rejected(env):
 # BE-CANCEL-1C-R1: VERIFY_MEET_GREET tenant authorization and write ordering
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('role', ROLES)
+@pytest.mark.parametrize('role', MANAGER_ROLES)
 def test_verify_meet_greet_normal_flow_succeeds(env, role):
     env.seed('m1', 'MEET_GREET_REQUIRED')
     res = env.review('m1', 'VERIFY_MEET_GREET', role=role)
@@ -286,6 +295,9 @@ def test_verify_meet_greet_normal_flow_succeeds(env, role):
 
 
 def test_verify_meet_greet_client_level_normal_flow_succeeds(env):
+    # R1: client-level verify requires the tenant client profile to exist.
+    env.table.put_item(Item={'PK': f'COMPANY#{TENANT}', 'SK': f'CLIENT#{CLIENT}',
+                             'company_id': TENANT, 'client_id': CLIENT})
     res = rv.handler(review_event({'client_id': CLIENT, 'status': 'VERIFY_MEET_GREET'}), None)
     assert res['statusCode'] == 200, res['body']
     assert env.client_meta()['meet_and_greet_completed'] is True

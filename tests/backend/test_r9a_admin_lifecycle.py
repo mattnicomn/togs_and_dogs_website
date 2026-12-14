@@ -176,8 +176,13 @@ def test_unarchive_restores_pending_preserves_completed(mock_log):
         "SK": "CLIENT#1"
     })
     
+    # R1: a previously approved booking (it has jobs) restores to ASSIGNED/APPROVED
+    # only while it still passes the approval gate; the fallback to PENDING_REVIEW is
+    # covered in test_approval_gate.py.
+    from common.approval_gate import ApprovalDecision
     with patch('handlers.admin_handler.get_item', side_effect=local_get), \
-         patch('common.db.get_item', side_effect=local_get):
+         patch('common.db.get_item', side_effect=local_get), \
+         patch('common.approval_gate.evaluate_approval', return_value=ApprovalDecision(True)):
         resp = handlers.admin_handler.handler(event, None)
         assert resp["statusCode"] == 200
         

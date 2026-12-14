@@ -1,5 +1,8 @@
 """
-Release 8V: Tests for optional staff visit notes and completion metadata.
+Release 8V: Tests for optional visit notes and completion metadata.
+
+R1 (2026-12-14): /admin/review status changes are owner/admin only, so the
+parent-completion path is exercised as admin and staff are refused (403).
 """
 import sys
 import os
@@ -49,10 +52,10 @@ def make_review_event(role, email, body_dict):
 @patch('handlers.review_handler.log_action')
 @patch('handlers.review_handler.notify_event', return_value={"success": True, "message": "Mock notification sent."})
 @patch('common.cascade.cascade_status_to_job')
-@patch('common.auth.get_effective_role', return_value='staff')
-@patch('common.auth.get_claims', return_value={'email': 'staff@example.com'})
+@patch('common.auth.get_effective_role', return_value='admin')
+@patch('common.auth.get_claims', return_value={'email': 'admin@example.com'})
 def test_completed_stores_visit_notes(mock_claims, mock_role, mock_cascade, mock_notify, mock_log, mock_table, mock_get):
-    event = make_review_event('staff', 'staff@example.com', {
+    event = make_review_event('admin', 'admin@example.com', {
         "request_id": "req-123",
         "client_id": "client-123",
         "status": "COMPLETED",
@@ -77,18 +80,18 @@ def test_completed_stores_visit_notes(mock_claims, mock_role, mock_cascade, mock
     # Verify completion metadata got persisted
     assert "completed_at = :cat" in update_expression
     assert "completed_by = :cby" in update_expression
-    assert attr_values[":cby"] == "staff@example.com"
+    assert attr_values[":cby"] == "admin@example.com"
 
 @patch('handlers.review_handler.get_item', side_effect=mock_get_item)
 @patch('handlers.review_handler.table')
 @patch('handlers.review_handler.log_action')
 @patch('handlers.review_handler.notify_event', return_value={"success": True, "message": "Mock notification sent."})
 @patch('common.cascade.cascade_status_to_job')
-@patch('common.auth.get_effective_role', return_value='staff')
-@patch('common.auth.get_claims', return_value={'email': 'staff@example.com'})
+@patch('common.auth.get_effective_role', return_value='admin')
+@patch('common.auth.get_claims', return_value={'email': 'admin@example.com'})
 def test_completed_without_notes_ok(mock_claims, mock_role, mock_cascade, mock_notify, mock_log, mock_table, mock_get):
     # Empty notes
-    event = make_review_event('staff', 'staff@example.com', {
+    event = make_review_event('admin', 'admin@example.com', {
         "request_id": "req-123",
         "client_id": "client-123",
         "status": "COMPLETED",
@@ -113,12 +116,12 @@ def test_completed_without_notes_ok(mock_claims, mock_role, mock_cascade, mock_n
 @patch('handlers.review_handler.log_action')
 @patch('handlers.review_handler.notify_event', return_value={"success": True, "message": "Mock notification sent."})
 @patch('common.cascade.cascade_status_to_job')
-@patch('common.auth.get_effective_role', return_value='staff')
-@patch('common.auth.get_claims', return_value={'email': 'staff@example.com'})
+@patch('common.auth.get_effective_role', return_value='admin')
+@patch('common.auth.get_claims', return_value={'email': 'admin@example.com'})
 def test_visit_notes_over_500_chars_rejected(mock_claims, mock_role, mock_cascade, mock_notify, mock_log, mock_table, mock_get):
     # Over 500 chars
     oversized_notes = "A" * 501
-    event = make_review_event('staff', 'staff@example.com', {
+    event = make_review_event('admin', 'admin@example.com', {
         "request_id": "req-123",
         "client_id": "client-123",
         "status": "COMPLETED",
@@ -141,6 +144,16 @@ def test_visit_notes_over_500_chars_rejected(mock_claims, mock_role, mock_cascad
 @patch('common.auth.get_effective_role', return_value='admin')
 @patch('common.auth.get_claims', return_value={'email': 'admin@example.com'})
 def test_non_completed_transition_ignores_notes(mock_claims, mock_role, mock_cascade, mock_notify, mock_log, mock_table, mock_get):
+    from common.approval_gate import ApprovalDecision
+    gate = patch('common.approval_gate.evaluate_approval', return_value=ApprovalDecision(True))
+    gate.start()
+    try:
+        _non_completed_transition_ignores_notes(mock_table)
+    finally:
+        gate.stop()
+
+
+def _non_completed_transition_ignores_notes(mock_table):
     event = make_review_event('admin', 'admin@example.com', {
         "request_id": "req-admin",
         "client_id": "client-123",
@@ -162,6 +175,19 @@ def test_non_completed_transition_ignores_notes(mock_claims, mock_role, mock_cas
     assert ":vn" not in attr_values
     assert ":cat" not in attr_values
     assert ":cby" not in attr_values
+
+@patch('handlers.review_handler.get_item', side_effect=mock_get_item)
+@patch('handlers.review_handler.table')
+@patch('common.auth.get_effective_role', return_value='staff')
+@patch('common.auth.get_claims', return_value={'email': 'staff@example.com'})
+def test_staff_cannot_complete_parent_through_review(mock_claims, mock_role, mock_table, mock_get):
+    event = make_review_event('staff', 'staff@example.com', {
+        "request_id": "req-123", "client_id": "client-123",
+        "status": "COMPLETED", "visit_notes": "note"})
+    res = review_handler(event, None)
+    assert res["statusCode"] == 403
+    mock_table.update_item.assert_not_called()
+
 
 def test_client_sanitization_redacts_completion_fields():
     from common.auth import sanitize_booking_for_role

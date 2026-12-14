@@ -106,8 +106,10 @@ def handler(event, context):
         if request_id:
             request_item = get_item(f"REQ#{request_id}", f"CLIENT#{client_id}") or {}
 
-        if new_status in ['APPROVED', 'BOOKED', 'DECLINED', 'CANCELLED', 'ARCHIVED', 'DELETED'] and role not in ['owner', 'admin']:
-            return error(403, "Forbidden: Only owners and admins can perform sensitive transitions", event)
+        # R1: every /admin/review status change (including Meet & Greet verification)
+        # is owner/admin only. Staff execute visits through /admin/job/start|complete.
+        if role not in ['owner', 'admin']:
+            return error(403, "Forbidden: Only owners and admins can change booking status", event)
 
         # 4. Handle VERIFY_MEET_GREET pseudo-status (updates Client Metadata)
         if new_status == 'VERIFY_MEET_GREET':
@@ -132,6 +134,12 @@ def handler(event, context):
                 if str(request_item.get('status') or '').upper() == CANCELLATION_REQUESTED_STATUS:
                     return _cancellation_conflict(event, request_item.get('status'))
             else:
+                # R1: client-level verification only for an existing, non-deleted tenant
+                # client profile, so it can never create a stray metadata record.
+                from common.approval_gate import tenant_client_profile_exists
+                if not tenant_client_profile_exists(company_id, client_id):
+                    print(f"SECURITY: Client-level VERIFY_MEET_GREET for unknown CLIENT#{client_id} by {user_email}")
+                    return error(403, "Forbidden", event)
                 # Client-level verification: refuse client metadata owned by another tenant.
                 existing_meta = get_item(f"CLIENT#{client_id}", "METADATA") or {}
                 meta_company = existing_meta.get('company_id')
@@ -244,37 +252,28 @@ def handler(event, context):
             print(f"REJECTED: Invalid transition from {current_status} to {new_status}")
             return bad_request(f"Invalid transition from {current_status} to {new_status}", event)
  
-        # 3. Enforce validation rules for specific statuses
-        if current_status != new_status:
-            if new_status in ['APPROVED', 'BOOKED']:
-                pet_id = request_item.get('pet_id')
-                pet_metadata = {}
-                if pet_id:
-                    pet_metadata = get_item(f"PET#{pet_id}", f"CLIENT#{client_id}") or {}
-                
-                # Check M&G requirements
-                if current_status not in ['QUOTED', 'QUOTE_SENT', 'MG_COMPLETED', 'QUOTE_NEEDED']:
-                    mg_required = pet_metadata.get('meet_and_greet_required')
-                    if mg_required is None:
-                        mg_required = True # Default to true for safety
-                        
-                    mg_completed = pet_metadata.get('meet_and_greet_completed', False)
-                    
-                    if mg_required and not mg_completed:
-                        return bad_request(
-                            "Meet & Greet must be marked completed before this request can move forward to Approved.", 
-                            event
-                        )
-                
-                # Check Quote requirements
-                quote_amount = float(pet_metadata.get('quote_amount', 0))
-                payment_status = pet_metadata.get('payment_status', 'Not Quoted')
-                
-                if quote_amount > 0 and payment_status not in ['Accepted', 'Deposit Paid', 'Paid in Full']:
-                    return bad_request(
-                        "Quote must be accepted and payment status updated before this request can move forward to Approved.",
-                        event
-                    )
+        # 3. R1 approval gate: every NEW approval (including restoring a cancelled
+        #    booking to APPROVED) needs tenant-tagged client Meet & Greet evidence, the
+        #    accepted current quote revision (> $0) and payment readiness. No status-
+        #    based or pet-flag bypass. Runs before any write, notification, job,
+        #    cascade or calendar call. Reverts from an already-approved working state
+        #    (e.g. ASSIGNED -> APPROVED) are not new approvals.
+        from common.approval_gate import requires_approval_gate, evaluate_approval
+        if requires_approval_gate(current_status, new_status):
+            from common.auth import get_current_company_id
+            try:
+                gate_company_id = get_current_company_id(event)
+            except PermissionError:
+                return error(403, "Forbidden", event)
+            decision = evaluate_approval(request_item, gate_company_id, workflow_type.value)
+            if not decision.ok:
+                print(f"REJECTED: [Req:{request_id}] Approval blocked: {decision.code} ({decision.reason})")
+                from common.response import format_response
+                return format_response(409, {
+                    "error": decision.message,
+                    "code": decision.code,
+                    "current_status": current_status,
+                }, event)
 
         if new_status == 'ASSIGNED':
             # Ensure a worker is assigned
@@ -532,6 +531,20 @@ def handler(event, context):
                             company_id=profile_company_id,
                             updated_by=updated_by
                         )
+                        # R1: a profile created FROM this intake keeps the intake's
+                        # verified, tenant-tagged Meet & Greet (no repeat verification).
+                        # Email-matched existing profiles are never given it.
+                        if profile_result.get('action') == 'created':
+                            from common.client_profile import carry_verified_meet_greet_to_new_profile
+                            carry = carry_verified_meet_greet_to_new_profile(
+                                request_item=request_item,
+                                request_id=request_id,
+                                source_client_id=client_id,
+                                profile_id=profile_result.get('client_profile_id'),
+                                company_id=profile_company_id,
+                                updated_by=updated_by,
+                            )
+                            profile_result['meet_greet_carried'] = carry.get('carried') is True
                     except Exception as profile_err:
                         # FAIL-SAFE: Log but do not block approval
                         print(f"WARNING: [Req:{request_id}] Client profile automation failed: {profile_err}")
