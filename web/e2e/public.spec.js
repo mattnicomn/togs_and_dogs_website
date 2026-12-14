@@ -16,6 +16,25 @@ const expectNoForbiddenText = async (page) => {
   }
 };
 
+test.describe('Network guard self-test', () => {
+  test('live hosts are blocked before any request leaves the machine', async ({ page }) => {
+    const net = await installNetworkGuard(page);
+    await page.goto('/');
+    const targets = [
+      'https://a022yxuiue.execute-api.us-east-1.amazonaws.com/prod/admin/requests',
+      'https://cognito-idp.us-east-1.amazonaws.com/',
+      'https://toganddogs.usmissionhero.com/',
+      'https://api.stripe.com/v1/charges',
+      'https://www.googleapis.com/calendar/v3/users/me/calendarList',
+    ];
+    const results = await page.evaluate(async (urls) => Promise.all(urls.map(u =>
+      fetch(u, { method: 'GET', mode: 'no-cors' }).then(() => 'reached').catch(() => 'blocked'))), targets);
+    expect(results).toEqual(targets.map(() => 'blocked'));
+    expect(net.blocked.sort()).toEqual([...targets].sort());
+    expect(net.calls).toEqual([]);      // nothing was answered by the mock either
+  });
+});
+
 test.describe('Public site', () => {
   test('homepage shows the customer homepage with the Togs & Dogs brand', async ({ page }, testInfo) => {
     const net = await installNetworkGuard(page);

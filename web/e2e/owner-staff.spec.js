@@ -22,6 +22,9 @@ const assignedBooking = () => ({
 
 const openRequestList = async (page, petName) => {
   await page.getByRole('button', { name: 'Request List' }).click();
+  // Phone layout: status filters are collapsed behind the "Show Filters" toggle.
+  const showFilters = page.getByRole('button', { name: /^Show Filters/ });
+  if (await showFilters.isVisible()) await showFilters.click();
   await page.getByRole('button', { name: /All Active/ }).first().click();
   await expect(page.getByText(petName).first()).toBeVisible();
 };
@@ -30,7 +33,6 @@ test.describe('Owner dashboard', () => {
   test.beforeEach(async ({ page }) => { await signInAs(page, 'owner'); });
 
   test('approval blocked for Meet & Greet -> confirm -> client-level verify -> approve', async ({ page }, testInfo) => {
-    test.skip(testInfo.project.name === 'mobile', 'request-list row actions are desktop-first; covered on desktop');
     let verified = false;
     const net = await installNetworkGuard(page, [
       { method: 'GET', path: /^\/admin\/requests$/, respond: () => ({ status: 200, body: { requests: [pendingBooking()], lastKey: null } }) },
@@ -64,7 +66,6 @@ test.describe('Owner dashboard', () => {
   });
 
   test('approval blocked for the quote shows the reason, no Meet & Greet prompt', async ({ page }, testInfo) => {
-    test.skip(testInfo.project.name === 'mobile', 'request-list row actions are desktop-first; covered on desktop');
     const net = await installNetworkGuard(page, [
       { method: 'GET', path: /^\/admin\/requests$/, respond: () => ({ status: 200, body: { requests: [pendingBooking()], lastKey: null } }) },
       { method: 'POST', path: /^\/admin\/review$/, respond: () => ({ status: 409, body: { code: 'APPROVAL_BLOCKED_QUOTE',
