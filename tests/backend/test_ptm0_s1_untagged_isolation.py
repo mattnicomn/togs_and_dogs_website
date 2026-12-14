@@ -187,6 +187,54 @@ def test_s1_cursor_cap_fails_closed_without_partial_success(
     s1_read_table.audit.assert_not_called()
 
 
+@pytest.mark.parametrize('company', TENANTS)
+@pytest.mark.parametrize('status', ['ALL', 'PENDING_REVIEW', None])
+def test_s1_cursor_cap_with_authorized_rows_returns_them_and_continues_safely(
+        s1_read_table, company, status):
+    """P0 2026-12-14: the read cap is reached after authorized rows were collected.
+    The handler returns those rows with a cursor built from the last RETURNED row,
+    never exposes excluded rows or their keys, and the next page resumes without
+    skips or duplicates."""
+    from common.tenant_read_scope import MAX_TENANT_PAGE_READS
+    evaluation = 2
+    count = MAX_TENANT_PAGE_READS * evaluation + 1  # one authorized row lies beyond the first call's cap
+    rows = s1_ordered_rows(count)
+    for i in (0, count - 1):
+        rows[i] = dict(s1_request(f'{i:03d}-own', company), created_at=rows[i]['created_at'])
+    s1_read_table.seed(rows)
+    query = {'limit': '2'}
+    if status is not None:
+        query['status'] = status
+    fields = ('PK', 'SK') if status == 'ALL' else ('PK', 'SK', 'status', 'created_at')
+    seen, cursors, reads = [], [], []
+    with s1_bounded_pages(s1_read_table.table, status, evaluation) as (calls, _):
+        for _ in range(4):
+            before = calls.call_count
+            response = s1_read_table.handler(s1_event(company, query=query), {})
+            reads.append(calls.call_count - before)
+            assert response['statusCode'] == 200
+            serialized = json.dumps(response)
+            assert 'sensitive' not in serialized  # no excluded row, key or value is observable
+            body = json.loads(response['body'])
+            assert set(body) == {'requests', 'lastKey'}  # unchanged response shape
+            seen.extend(row['request_id'] for row in body['requests'])
+            if body['lastKey'] is None:
+                break
+            cursor = json.loads(body['lastKey'])
+            assert body['requests'], 'a cursor is only published after returning a row'
+            assert cursor == {field: body['requests'][-1][field] for field in fields}
+            assert cursor not in cursors
+            cursors.append(cursor)
+            query['startKey'] = body['lastKey']
+        else:
+            pytest.fail('pagination did not terminate')
+    assert reads[0] == MAX_TENANT_PAGE_READS  # first call really hit the cap
+    assert seen == ['000-own', f'{count - 1:03d}-own']  # complete, ordered, no duplicates
+    assert all(call.kwargs['Limit'] == calls.call_args_list[0].kwargs['Limit']
+               for call in calls.call_args_list)
+    s1_read_table.audit.assert_not_called()
+
+
 @pytest.mark.parametrize('status', ['ALL', 'PENDING_REVIEW', None])
 @pytest.mark.parametrize('at_cap', [False, True], ids=['before-cap', 'on-cap'])
 @pytest.mark.parametrize('authorized', [False, True], ids=['exhausted', 'later-authorized'])
