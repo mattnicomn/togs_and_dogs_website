@@ -152,8 +152,26 @@ def test_s1_cursor_cap_fails_closed_without_partial_success(
     with s1_bounded_pages(s1_read_table.table, status, 2 if partial else 1) as (calls, pages):
         response = s1_read_table.handler(event, {})
 
-    assert calls.call_count == MAX_TENANT_PAGE_READS
     assert bool(pages[0]['Items']) is partial
+    if partial:
+        # P0 2026-12-14: authorized rows collected before the cap are returned with a cursor
+        # built from the last RETURNED row (never an excluded evaluated key). Excluded rows
+        # stay invisible. The former behavior discarded them and returned 503, which blanked
+        # the production admin list once the table exceeded one evaluation page.
+        assert response['statusCode'] == 200
+        body = json.loads(response['body'])
+        # Keeping the evaluation limit, the scan now reaches the authorized row beyond the
+        # former cap and exhausts: both authorized rows, no cursor, fewer reads than the cap.
+        assert [row['request_id'] for row in body['requests']] == [rows[0]['request_id'], rows[-1]['request_id']]
+        assert body['lastKey'] is None
+        assert calls.call_count < MAX_TENANT_PAGE_READS
+        for row in rows[1:-1]:
+            assert row['PK'] not in json.dumps(response)
+        assert all(call.kwargs['Limit'] == calls.call_args_list[0].kwargs['Limit']
+                   for call in calls.call_args_list)
+        s1_read_table.audit.assert_not_called()
+        return
+    assert calls.call_count == MAX_TENANT_PAGE_READS
     assert pages[-1]['LastEvaluatedKey']  # Not database exhaustion.
     assert response == error(503, 'PAGINATION_TRAVERSAL_LIMIT_REACHED', event)
     body = json.loads(response['body'])
