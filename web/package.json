@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "test:legacy": "node --test tests/clientManagement.test.js tests/phase1b3.test.js",
     "test:components": "vitest run",
-    "test": "npm run test:legacy && npm run test:components"
+    "test": "npm run test:legacy && npm run test:components",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "amazon-cognito-identity-js": "^6.3.16",
@@ -21,7 +22,9 @@
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.10.1",
     "@eslint/js": "^9.39.4",
+    "@playwright/test": "1.49.1",
     "@testing-library/jest-dom": "^7.0.0",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",
