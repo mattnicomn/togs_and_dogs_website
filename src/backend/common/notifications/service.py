@@ -68,10 +68,14 @@ def _increment_monthly_send_count(month_key, company_id="tog_and_dogs"):
         print(f"WARNING: Failed to increment monthly send quota count: {e}")
 
 
-def _write_ledger_entry(request_id, event_type, recipient, status, provider=None, provider_message_id=None, error_message=None, record=None):
+def _write_ledger_entry(request_id, event_type, recipient, status, provider=None, provider_message_id=None, error_message=None, record=None, cycle_key=None):
     """
     Writes a single audit record to the Notification Ledger (DynamoDB).
     Completely isolated and non-blocking.
+
+    B1A: one row per recipient per delivery attempt. A delivered row is keyed by its own provider
+    message id (every message has exactly one recipient, so ids are distinct); every other row gets
+    a fresh uuid, so rows never overwrite one another.
     """
     try:
         import uuid
@@ -116,7 +120,8 @@ def _write_ledger_entry(request_id, event_type, recipient, status, provider=None
             ledger_item["stripe_checkout_session_id"] = stripe_checkout_session_id
         if stripe_payment_url:
             ledger_item["stripe_payment_url"] = stripe_payment_url
-
+        if cycle_key:
+            ledger_item["cycle_key"] = cycle_key
 
         put_item(ledger_item)
         return notification_id
@@ -125,10 +130,35 @@ def _write_ledger_entry(request_id, event_type, recipient, status, provider=None
         return None
 
 
-def _is_recent_duplicate(event_type, recipient, request_id, window_minutes=5):
+def _query_status_index_since(status, cutoff_iso, filter_expression):
+    """Query StatusIndex (hash=status, range=created_at) for rows newer than cutoff.
+
+    B1A: created_at is the index RANGE key, so it must be in KeyConditionExpression;
+    DynamoDB rejects key attributes in a FilterExpression (ValidationException), which made
+    every earlier dedup/rate-limit check fail open. Paginates.
+    """
+    from common.db import table
+    from boto3.dynamodb.conditions import Key
+
+    items = []
+    kwargs = {
+        'IndexName': 'StatusIndex',
+        'KeyConditionExpression': Key('status').eq(status) & Key('created_at').gt(cutoff_iso),
+        'FilterExpression': filter_expression,
+    }
+    while True:
+        resp = table.query(**kwargs)
+        items.extend(resp.get('Items', []))
+        last = resp.get('LastEvaluatedKey')
+        if not last:
+            return items
+        kwargs['ExclusiveStartKey'] = last
+
+
+def _is_recent_duplicate(event_type, recipient, request_id, window_minutes=5, company_id=None):
     """
     Checks the notification ledger for a recent send matching the same
-    event_type + recipient + request_id within the dedup window.
+    event_type + recipient + request_id (+ company_id when known) within the dedup window.
     Returns True if a duplicate exists (should skip), False otherwise.
     Fail-open: if the query fails, returns False (allow send).
     """
@@ -136,41 +166,100 @@ def _is_recent_duplicate(event_type, recipient, request_id, window_minutes=5):
         return False
         
     try:
-        from common.db import table
-        from boto3.dynamodb.conditions import Key, Attr
+        from boto3.dynamodb.conditions import Attr
         from datetime import datetime, timezone, timedelta
         
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=window_minutes)).isoformat()
         recipient_clean = recipient.strip().lower()
-        
-        # Check for 'sent' status
-        resp = table.query(
-            IndexName='StatusIndex',
-            KeyConditionExpression=Key('status').eq('sent'),
-            FilterExpression=Attr('request_id').eq(request_id) & 
-                             Attr('event_type').eq(event_type) & 
-                             Attr('recipient_email').eq(recipient_clean) & 
-                             Attr('created_at').gt(cutoff)
-        )
-        if len(resp.get('Items', [])) > 0:
-            return True
-            
-        # Also check for dry-run/disabled skips
-        resp_skip = table.query(
-            IndexName='StatusIndex',
-            KeyConditionExpression=Key('status').eq('skipped_disabled'),
-            FilterExpression=Attr('request_id').eq(request_id) & 
-                             Attr('event_type').eq(event_type) & 
-                             Attr('recipient_email').eq(recipient_clean) & 
-                             Attr('created_at').gt(cutoff)
-        )
-        if len(resp_skip.get('Items', [])) > 0:
-            return True
-            
+        flt = (Attr('request_id').eq(request_id) &
+               Attr('event_type').eq(event_type) &
+               Attr('recipient_email').eq(recipient_clean))
+        if company_id:
+            flt = flt & Attr('company_id').eq(company_id)
+
+        # 'sent' rows, then dry-run/disabled skips (unchanged semantics)
+        for status in ('sent', 'skipped_disabled'):
+            if _query_status_index_since(status, cutoff, flt):
+                return True
         return False
     except Exception as e:
-        print(f"WARNING: Dedup check failed (fail-open): {e}")
+        print(f"WARNING: Dedup check failed (fail-open): {type(e).__name__}")
         return False
+
+
+# --- B1A: per-recipient send claims (idempotency for events with a workflow cycle id) ------------
+
+_CLAIM_STALE_SECONDS = 600          # a 'pending' claim older than this is treated as abandoned
+_CLAIM_TTL_SECONDS = 30 * 24 * 3600  # DynamoDB TTL (expires_at) cleans claims up
+
+
+def _notification_cycle_key(event_type, record):
+    """Workflow occurrence/cycle id that scopes idempotency, or None when the event has none."""
+    if event_type == 'VISIT_CANCELLED':
+        cycle = record.get('cancellation_request_id')
+        if isinstance(cycle, str) and cycle.strip():
+            return f"cancellation:{cycle.strip()}"
+    return None
+
+
+def _claim_keys(company_id, request_id, event_type, cycle_key, recipient):
+    import hashlib
+    digest = hashlib.sha256(recipient.strip().lower().encode('utf-8')).hexdigest()[:32]
+    return (f"NOTIFCLAIM#{company_id}#{request_id}#{event_type}#{cycle_key}", f"RCPT#{digest}")
+
+
+def _acquire_send_claim(company_id, request_id, event_type, cycle_key, recipient):
+    """Atomically claim the right to send one message to one recipient for one cycle.
+
+    Returns (state, keys): state is 'acquired', 'already_sent', 'in_flight' or 'unavailable'.
+    'unavailable' (DynamoDB error) fails open so a ledger outage never blocks delivery; this is
+    at-most-once per recipient/cycle under normal operation, not a proven exactly-once guarantee.
+    """
+    import time
+    keys = _claim_keys(company_id, request_id, event_type, cycle_key, recipient)
+    now = int(time.time())
+    try:
+        from common.db import table
+        from botocore.exceptions import ClientError
+        try:
+            table.put_item(
+                Item={
+                    'PK': keys[0], 'SK': keys[1], 'entity_type': 'NOTIFICATION_CLAIM',
+                    'claim_status': 'pending', 'claimed_epoch': now,
+                    'expires_at': now + _CLAIM_TTL_SECONDS, 'company_id': company_id,
+                    'request_id': request_id, 'event_type': event_type, 'cycle_key': cycle_key,
+                },
+                ConditionExpression=('attribute_not_exists(PK) OR claim_status = :released '
+                                     'OR (claim_status = :pending AND claimed_epoch < :stale)'),
+                ExpressionAttributeValues={':released': 'released', ':pending': 'pending',
+                                           ':stale': now - _CLAIM_STALE_SECONDS},
+            )
+            return 'acquired', keys
+        except ClientError as ce:
+            if ce.response.get('Error', {}).get('Code') != 'ConditionalCheckFailedException':
+                raise
+        existing = table.get_item(Key={'PK': keys[0], 'SK': keys[1]}, ConsistentRead=True).get('Item') or {}
+        return ('already_sent' if existing.get('claim_status') == 'sent' else 'in_flight'), keys
+    except Exception as e:
+        print(f"WARNING: Notification claim unavailable (fail-open): {type(e).__name__}")
+        return 'unavailable', None
+
+
+def _finish_send_claim(keys, delivered, message_id=None):
+    """Mark a claim 'sent' (blocks re-sends for this cycle) or 'released' (a retry may send)."""
+    if not keys:
+        return
+    try:
+        from common.db import table
+        values = {':s': 'sent' if delivered else 'released'}
+        expr = "SET claim_status = :s"
+        if delivered and message_id:
+            expr += ", provider_message_id = :m"
+            values[':m'] = message_id
+        table.update_item(Key={'PK': keys[0], 'SK': keys[1]}, UpdateExpression=expr,
+                          ExpressionAttributeValues=values)
+    except Exception as e:
+        print(f"WARNING: Notification claim update failed: {type(e).__name__}")
 
 def _resolve_potential_recipients_with_reasons(event_type, record, config):
     """
@@ -372,11 +461,15 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
             print(f"NOTIFICATION_IDLE: {msg}")
             return {"success": True, "message": msg}
 
+        # B1A: events that carry a workflow cycle id are made idempotent per recipient with
+        # send claims (see dispatch below); others keep the time-window guard.
+        cycle_key = _notification_cycle_key(event_type, record)
+
         # Multi-day dedup guard (Release 7F)
-        if event_type in ['STAFF_ASSIGNED', 'VISIT_SCHEDULED']:
+        if event_type in ['STAFF_ASSIGNED', 'VISIT_SCHEDULED'] or (event_type == 'VISIT_CANCELLED' and not cycle_key):
             valid_recipients = []
             for r in recipients:
-                if _is_recent_duplicate(event_type, r, request_id):
+                if _is_recent_duplicate(event_type, r, request_id, company_id=quota_company_id):
                     _write_ledger_entry(
                         request_id=request_id,
                         event_type=event_type,
@@ -436,30 +529,69 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
             print(f"NOTIFICATION_MISSING_TEMPLATE: {msg}")
             return {"success": False, "message": msg}
 
-        # 5. Dispatch
+        # 5. Dispatch — B1A: one independently addressed message per intended recipient.
+        # No message ever carries another recipient's address (To/Cc/Bcc/headers), and each
+        # recipient gets its own provider result, message id and ledger row.
         client = get_notification_client(config)
         event_key = f"{request_id}_{event_type}_{record.get('updated_at', 'v1')}"
-        
-        result = client.send_email(
-            recipients=recipients,
-            subject=subject,
-            body_text=body_text,
-            body_html=body_html,
-            event_key=event_key
-        )
 
-        # 6. Post-Dispatch Ledger Logging for Active Recipients
+        outcomes = []          # (recipient, result or None when skipped as duplicate)
+        used_message_ids = set()
         for r in recipients:
+            claim_keys = None
+            if cycle_key:
+                claim_state, claim_keys = _acquire_send_claim(quota_company_id, request_id, event_type, cycle_key, r)
+                if claim_state in ('already_sent', 'in_flight'):
+                    _write_ledger_entry(
+                        request_id=request_id,
+                        event_type=event_type,
+                        recipient=r,
+                        status='skipped_duplicate',
+                        provider='dedup',
+                        error_message=f"Skipped: notification for this cycle is {claim_state.replace('_', ' ')}",
+                        record=record,
+                        cycle_key=cycle_key
+                    )
+                    outcomes.append((r, None))
+                    continue
+
+            try:
+                result = client.send_email(
+                    recipients=[r],
+                    subject=subject,
+                    body_text=body_text,
+                    body_html=body_html,
+                    event_key=event_key
+                )
+            except Exception as send_err:
+                logger.error(f"NOTIFICATION_ERROR: provider adapter raised {type(send_err).__name__}")
+                result = {"delivered": False, "mode": config.NOTIFICATION_MODE, "provider": config.NOTIFICATION_PROVIDER,
+                          "message": "Notification failed due to an unexpected error.", "message_id": None}
+
+            message_id = result.get('message_id') if result.get('delivered') else None
+            if message_id and message_id in used_message_ids:
+                # Never let two recipients share a ledger key (webhook correlation stays per message).
+                print("WARNING: Provider returned a repeated message id; ledger row keyed by a new id.")
+                message_id = None
+            if message_id:
+                used_message_ids.add(message_id)
+            _finish_send_claim(claim_keys, bool(result.get('delivered')), message_id)
+            outcomes.append((r, result))
+
+            # 6. Post-Dispatch Ledger Logging (one row per recipient attempt)
             if result.get('delivered'):
-                _write_ledger_entry(
+                ledger_kwargs = dict(
                     request_id=request_id,
                     event_type=event_type,
                     recipient=r,
                     status='sent',
                     provider=result.get('provider'),
-                    provider_message_id=result.get('message_id'),
+                    provider_message_id=message_id,
                     record=record
                 )
+                if cycle_key:
+                    ledger_kwargs['cycle_key'] = cycle_key
+                _write_ledger_entry(**ledger_kwargs)
                 # Increment monthly send count atomically (Release 6J)
                 # Release 11E: Pass per-tenant company_id
                 _increment_monthly_send_count(month_key, company_id=quota_company_id)
@@ -471,26 +603,32 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                     not config.ENABLED or
                     config.NOTIFICATION_MODE == 'log_only'
                 )
-                if is_dry_run_or_log:
-                    _write_ledger_entry(
-                        request_id=request_id,
-                        event_type=event_type,
-                        recipient=r,
-                        status='skipped_disabled',
-                        provider='log_only',
-                        error_message=result.get('message'),
-                        record=record
-                    )
-                else:
-                    _write_ledger_entry(
-                        request_id=request_id,
-                        event_type=event_type,
-                        recipient=r,
-                        status='failed',
-                        provider=result.get('provider'),
-                        error_message=result.get('message'),
-                        record=record
-                    )
+                ledger_kwargs = dict(
+                    request_id=request_id,
+                    event_type=event_type,
+                    recipient=r,
+                    status='skipped_disabled' if is_dry_run_or_log else 'failed',
+                    provider='log_only' if is_dry_run_or_log else result.get('provider'),
+                    error_message=result.get('message'),
+                    record=record
+                )
+                if cycle_key:
+                    ledger_kwargs['cycle_key'] = cycle_key
+                _write_ledger_entry(**ledger_kwargs)
+
+        attempted = [res for _, res in outcomes if res is not None]
+        delivered = [res for res in attempted if res.get('delivered')]
+        if not attempted:
+            return {"success": True, "message": "Skipped: duplicate notification already sent."}
+        if len(delivered) == len(attempted):
+            result = dict(delivered[0])
+            result['message'] = "Email sent."
+        elif not delivered:
+            result = dict(attempted[0])
+        else:
+            result = dict(delivered[0])
+            result['delivered'] = False
+            result['message'] = f"Email sent to {len(delivered)} of {len(attempted)} recipients."
 
         # 7. Metadata Update for Approval
         if event_type == 'CUSTOMER_APPROVED' and request_id and client_id:
@@ -518,8 +656,11 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                 "provider": result.get('provider', 'unknown'),
                 "mode": result.get('mode', 'unknown'),
                 "recipient_domains": recipient_domains,
+                "messages_attempted": len(attempted),
+                "messages_delivered": len(delivered),
+                "duplicates_skipped": len(outcomes) - len(attempted),
                 "status": "success" if result.get('delivered') else "failed",
-                "message_id": result.get('message_id') if result.get('delivered') else None
+                "message_ids": [res.get('message_id') for res in delivered]
             }
             print(f"NOTIFICATION_METADATA: {json.dumps(log_meta)}")
         except Exception as log_err:
@@ -547,15 +688,11 @@ def check_payment_email_rate_limit(request_id):
         
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         
-        # Query StatusIndex for 'sent'
-        resp = table.query(
-            IndexName='StatusIndex',
-            KeyConditionExpression=Key('status').eq('sent'),
-            FilterExpression=Attr('request_id').eq(request_id) & 
-                             Attr('event_type').eq('PAYMENT_LINK_EMAIL') & 
-                             Attr('created_at').gt(cutoff)
-        )
-        sent_count = len(resp.get('Items', []))
+        # Query StatusIndex for 'sent' (B1A: created_at is the index range key -> key condition)
+        sent_count = len(_query_status_index_since(
+            'sent', cutoff,
+            Attr('request_id').eq(request_id) & Attr('event_type').eq('PAYMENT_LINK_EMAIL')
+        ))
         return sent_count >= 3
     except Exception as e:
         print(f"WARNING: Rate limit check failed (fail-open): {e}")

@@ -29,6 +29,17 @@ class SESClient:
         Returns: { "delivered": bool, "mode": str, "message": str }
         """
         mode = self.config.NOTIFICATION_MODE
+
+        # B1A: exactly one recipient per message (see PostmarkClient.send_email).
+        if not isinstance(recipients, (list, tuple)) or len(recipients) != 1:
+            logger.error("NOTIFICATION_REFUSED: a message must have exactly one recipient.")
+            return {
+                "delivered": False,
+                "mode": mode,
+                "provider": "ses",
+                "message": "Notification refused: exactly one recipient per message is required.",
+                "message_id": None
+            }
         
         # 1. Handle Recipient Override for testing
         final_recipients = recipients

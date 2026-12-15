@@ -53,6 +53,18 @@ class PostmarkClient:
         """
         mode = self.config.NOTIFICATION_MODE
         provider = "postmark"
+
+        # B1A: every message is independently addressed to exactly one recipient, so no
+        # recipient can see another's address. The service sends once per recipient.
+        if not isinstance(recipients, (list, tuple)) or len(recipients) != 1:
+            logger.error("NOTIFICATION_REFUSED: a message must have exactly one recipient.")
+            return {
+                "delivered": False,
+                "mode": mode,
+                "provider": provider,
+                "message": "Notification refused: exactly one recipient per message is required.",
+                "message_id": None
+            }
         
         # 1. Handle Recipient Override for testing
         final_recipients = recipients
@@ -105,11 +117,10 @@ class PostmarkClient:
                 "message_id": None
             }
 
-        # Postmark Payload
-        # Supports multiple recipients by comma separating them in 'To'
+        # Postmark Payload: exactly one address in 'To'; no Cc/Bcc.
         payload = {
             "From": self.config.EMAIL_FROM,
-            "To": ",".join(final_recipients),
+            "To": final_recipients[0],
             "Subject": subject,
             "HtmlBody": body_html,
             "TextBody": body_text,

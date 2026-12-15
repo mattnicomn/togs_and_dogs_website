@@ -1178,6 +1178,45 @@ booking-confirmed template; `CUSTOMER_APPROVED` is the closest "confirmed" messa
 Consistent with the OPS-2 finding that UI copy can overstate actual backend
 notification behavior.
 
+#### Delivery, ledger and duplicate-prevention contract (B1A, 2026-12-15)
+Defects found in the CP3/CP6 `tog_and_dogs` acceptance (deployed cancellation
+Lambda `861IQw…`): `VISIT_CANCELLED` went out as ONE Postmark message with the
+customer, staff and admin addresses together in `To`; the ledger (PK
+`NOTIF#<provider message id>`) therefore kept one row for three recipients; and the
+duplicate check (and the payment-link rate limit) put `created_at`, the
+`StatusIndex` range key, in a `FilterExpression`, which DynamoDB rejects, so every
+check failed open.
+
+Contract after B1A (`common/notifications/service.py`, `postmark_client.py`,
+`ses_client.py`):
+- One independently addressed message per intended recipient. The Postmark and SES
+  adapters refuse any message with more than one recipient; no Cc/Bcc. Per-role
+  preference flags, suppression, provider selection and the test-recipient override
+  are unchanged (with the override, each message goes to the override address and the
+  ledger keeps the intended recipient).
+- One ledger row per recipient per attempt. Delivered rows keep PK
+  `NOTIF#<provider message id>` (webhook correlation unchanged); other rows get a new
+  uuid; a repeated provider id is never reused as a key.
+- Window dedup (`STAFF_ASSIGNED`, `VISIT_SCHEDULED`, and `VISIT_CANCELLED` without a
+  cycle id) queries `StatusIndex` with `created_at` in the key condition, paginates,
+  and is scoped by tenant, request, event and recipient.
+- `VISIT_CANCELLED` with a `cancellation_request_id` uses a per-recipient send claim
+  (`NOTIFCLAIM#…`, conditional put, `expires_at` TTL). A retry of the same cycle sends
+  only to recipients whose earlier attempt did not deliver; a concurrent attempt skips
+  a recipient whose send is in flight; a new cycle id sends normally. Claim errors fail
+  open. This is at-most-once per recipient and cycle in normal operation, not proven
+  exactly-once: a crash after the provider accepts a message but before the claim is
+  marked sent allows one resend after 10 minutes.
+- Partial delivery returns `success: false` with "Email sent to N of M recipients."
+
+Validation: `tests/backend/test_b1a_notification_recipient_isolation.py` (moto table
+with the deployed key schema plus a proxy that applies DynamoDB's key-attribute
+filter rule, real Postmark payload builder, fake HTTP). Against unchanged `main`
+`7ac66a0`: 15 failed, 2 passed (strict-proxy self-test and the single-recipient
+regression). After B1A: 17 passed; existing notification, ledger, webhook, quota and
+payment-email suites pass. Not covered offline: real Postmark delivery and inbox
+receipt; it needs a deployed acceptance run.
+
 ### Capability matrix
 A IMPLEMENTED_END_TO_END · B BACKEND_API_READY_MOBILE_UI_MISSING · C PARTIAL ·
 D MISSING · E NEEDS_DESIGN.
