@@ -61,9 +61,21 @@ class KeySchemaStrictTable:
 
     def __init__(self, table):
         self._table = table
+        self.fail_claim_sks = set()     # claim SKs whose put fails with a storage error
+        self.fail_all_claims = False
 
     def __getattr__(self, name):
         return getattr(self._table, name)
+
+    def put_item(self, **kwargs):
+        item = kwargs.get("Item") or {}
+        if str(item.get("PK", "")).startswith("NOTIFCLAIM#") and (
+                self.fail_all_claims or item.get("SK") in self.fail_claim_sks):
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException",
+                                         "Message": "internal arn:aws:dynamodb:us-east-1:123456789012:table/x"}},
+                              "PutItem")
+        return self._table.put_item(**kwargs)
 
     def query(self, **kwargs):
         from boto3.dynamodb.conditions import ConditionBase, ConditionExpressionBuilder
@@ -353,3 +365,138 @@ def test_payment_rate_limit_query_is_valid_on_deployed_key_schema(env):
                              "event_type": "PAYMENT_LINK_EMAIL", "recipient_email": CLIENT})
     assert service.check_payment_email_rate_limit("req-pay") is True
     assert service.check_payment_email_rate_limit("req-other") is False
+
+
+# --- review corrections: single-mailbox destinations ----------------------------------------------
+
+BYPASS_DESTINATIONS = [
+    f"{CLIENT}, {STAFF}",
+    f"{CLIENT},{STAFF}",
+    f"{CLIENT};{STAFF}",
+    f"B1A Client <{CLIENT}>, {STAFF}",
+    f"group: {CLIENT}, {STAFF};",
+    f"{CLIENT}\r\nBcc: {STAFF}",
+    f"{CLIENT}\nCc: {STAFF}",
+    f"B1A <{CLIENT}>\r\n",
+    "not-an-email",
+    "user@",
+    "@example.com",
+    "a@@example.com",
+    "",
+]
+
+VALID_DESTINATIONS = [CLIENT, f"B1A Client <{CLIENT}>", f'"Client, B1A" <{CLIENT}>', f"  {CLIENT}  "]
+
+
+@pytest.mark.parametrize("bad", BYPASS_DESTINATIONS)
+def test_postmark_singleton_list_cannot_carry_multiple_or_malformed_destinations(env, bad):
+    table, fake = env
+    result = PostmarkClient(NotificationConfig()).send_email([bad], "s", "t", "<p>h</p>")
+    assert result["delivered"] is False
+    assert fake.payloads == []
+
+
+@pytest.mark.parametrize("bad", BYPASS_DESTINATIONS)
+def test_postmark_override_must_be_single_mailbox(env, bad):
+    table, fake = env
+    with patch.object(NotificationConfig, "TEST_RECIPIENT_OVERRIDE", bad or " "):
+        result = PostmarkClient(NotificationConfig()).send_email([CLIENT], "s", "t", "<p>h</p>")
+    assert result["delivered"] is False
+    assert fake.payloads == []
+
+
+@pytest.mark.parametrize("bad", BYPASS_DESTINATIONS)
+def test_ses_singleton_list_and_override_cannot_bypass_isolation(env, bad):
+    from common.notifications.ses_client import SESClient
+    client = SESClient(NotificationConfig())
+    with patch.object(NotificationConfig, "NOTIFICATION_MODE", "ses_production"), \
+            patch.object(client, "ses") as ses:
+        assert client.send_email([bad], "s", "t", "<p>h</p>")["delivered"] is False
+        with patch.object(NotificationConfig, "TEST_RECIPIENT_OVERRIDE", bad or " "):
+            assert client.send_email([CLIENT], "s", "t", "<p>h</p>")["delivered"] is False
+        ses.send_email.assert_not_called()
+
+
+@pytest.mark.parametrize("good", VALID_DESTINATIONS)
+def test_supported_single_mailbox_formats_still_send(env, good):
+    table, fake = env
+    result = PostmarkClient(NotificationConfig()).send_email([good], "s", "t", "<p>h</p>")
+    assert result["delivered"] is True
+    assert fake.payloads[0]["To"] == good.strip()
+
+
+def test_embedded_list_in_record_is_refused_and_other_recipients_still_delivered(env):
+    table, fake = env
+    rec = _record()
+    rec["client_email"] = f"{CLIENT}, intruder.b1a@example.com"
+    res = service.notify_event("VISIT_CANCELLED", rec)
+    assert res["success"] is False
+    assert sorted(fake.sent_to()) == sorted([STAFF, ADMIN])
+    assert all("intruder" not in json.dumps(p) for p in fake.payloads)
+
+
+# --- review corrections: claim storage failure withholds the send ---------------------------------
+
+def test_claim_storage_failure_withholds_send_with_sanitized_result(env):
+    table, fake = env
+    table.fail_all_claims = True
+    res = service.notify_event("VISIT_CANCELLED", _record())
+    assert fake.payloads == []
+    assert res["success"] is False
+    assert "arn:" not in res["message"] and "Exception" not in res["message"]
+    assert {r["recipient_email"] for r in _ledger(table, status="failed")} == {CLIENT, STAFF, ADMIN}
+    # recoverable: once storage recovers, a retry of the same cycle delivers to everyone once
+    table.fail_all_claims = False
+    assert service.notify_event("VISIT_CANCELLED", _record())["success"] is True
+    assert sorted(fake.sent_to()) == sorted([CLIENT, STAFF, ADMIN])
+
+
+def test_claim_failure_for_one_recipient_preserves_other_deliveries(env):
+    table, fake = env
+    staff_sk = service._claim_keys(TENANT, "req-b1a-1", "VISIT_CANCELLED", "cancellation:cyc-1", STAFF)[1]
+    table.fail_claim_sks = {staff_sk}
+    res = service.notify_event("VISIT_CANCELLED", _record())
+    assert res == {"success": False, "message": "Email sent to 2 of 3 recipients."}
+    assert sorted(fake.sent_to()) == sorted([CLIENT, ADMIN])
+    table.fail_claim_sks = set()
+    service.notify_event("VISIT_CANCELLED", _record())
+    assert fake.sent_to()[2:] == [STAFF]
+
+
+# --- review corrections: claim ownership ------------------------------------------------------------
+
+def _make_stale(table, claim_sk):
+    pk = service._claim_keys(TENANT, "req-b1a-1", "VISIT_CANCELLED", "cancellation:cyc-1", STAFF)[0]
+    table.update_item(Key={"PK": pk, "SK": claim_sk}, UpdateExpression="SET claimed_epoch = :e",
+                      ExpressionAttributeValues={":e": 1})
+    return pk
+
+
+def _claim_row(table):
+    pk, sk = service._claim_keys(TENANT, "req-b1a-1", "VISIT_CANCELLED", "cancellation:cyc-1", STAFF)
+    return table.get_item(Key={"PK": pk, "SK": sk})["Item"]
+
+
+@pytest.mark.parametrize("expired_delivered", [False, True])
+def test_expired_execution_cannot_overwrite_or_release_newer_claim(env, expired_delivered):
+    table, fake = env
+    args = (TENANT, "req-b1a-1", "VISIT_CANCELLED", "cancellation:cyc-1", STAFF)
+    state_a, claim_a = service._acquire_send_claim(*args)
+    assert state_a == "acquired"
+    _make_stale(table, _claim_row(table)["SK"])
+    state_b, claim_b = service._acquire_send_claim(*args)
+    assert state_b == "acquired"
+    newer_owner = _claim_row(table).get("claim_owner")
+
+    service._finish_send_claim(claim_a, expired_delivered, "msg-from-expired")
+    row = _claim_row(table)
+    assert row["claim_status"] == "pending"
+    assert row.get("claim_owner") == newer_owner
+    assert "provider_message_id" not in row
+
+    service._finish_send_claim(claim_b, True, "msg-from-newer")
+    row = _claim_row(table)
+    assert row["claim_status"] == "sent" and row["provider_message_id"] == "msg-from-newer"
+    # and the expired execution still cannot change it afterwards
+    service._finish_send_claim(claim_a, False)
+    assert _claim_row(table)["claim_status"] == "sent"

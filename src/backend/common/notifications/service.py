@@ -211,13 +211,17 @@ def _claim_keys(company_id, request_id, event_type, cycle_key, recipient):
 def _acquire_send_claim(company_id, request_id, event_type, cycle_key, recipient):
     """Atomically claim the right to send one message to one recipient for one cycle.
 
-    Returns (state, keys): state is 'acquired', 'already_sent', 'in_flight' or 'unavailable'.
-    'unavailable' (DynamoDB error) fails open so a ledger outage never blocks delivery; this is
-    at-most-once per recipient/cycle under normal operation, not a proven exactly-once guarantee.
+    Returns (state, claim): state is 'acquired', 'already_sent', 'in_flight' or 'unavailable'.
+    An acquired claim carries a unique ownership token; only that owner can finish it.
+    'unavailable' (storage/unexpected error) means the caller must NOT send: without a claim a
+    retry or a concurrent attempt could not tell whether this recipient was already emailed.
+    At-most-once per recipient/cycle under normal operation, not a proven exactly-once guarantee.
     """
     import time
+    import uuid
     keys = _claim_keys(company_id, request_id, event_type, cycle_key, recipient)
     now = int(time.time())
+    owner = str(uuid.uuid4())
     try:
         from common.db import table
         from botocore.exceptions import ClientError
@@ -225,7 +229,7 @@ def _acquire_send_claim(company_id, request_id, event_type, cycle_key, recipient
             table.put_item(
                 Item={
                     'PK': keys[0], 'SK': keys[1], 'entity_type': 'NOTIFICATION_CLAIM',
-                    'claim_status': 'pending', 'claimed_epoch': now,
+                    'claim_status': 'pending', 'claim_owner': owner, 'claimed_epoch': now,
                     'expires_at': now + _CLAIM_TTL_SECONDS, 'company_id': company_id,
                     'request_id': request_id, 'event_type': event_type, 'cycle_key': cycle_key,
                 },
@@ -234,32 +238,46 @@ def _acquire_send_claim(company_id, request_id, event_type, cycle_key, recipient
                 ExpressionAttributeValues={':released': 'released', ':pending': 'pending',
                                            ':stale': now - _CLAIM_STALE_SECONDS},
             )
-            return 'acquired', keys
+            return 'acquired', {'keys': keys, 'owner': owner}
         except ClientError as ce:
             if ce.response.get('Error', {}).get('Code') != 'ConditionalCheckFailedException':
                 raise
         existing = table.get_item(Key={'PK': keys[0], 'SK': keys[1]}, ConsistentRead=True).get('Item') or {}
-        return ('already_sent' if existing.get('claim_status') == 'sent' else 'in_flight'), keys
+        return ('already_sent' if existing.get('claim_status') == 'sent' else 'in_flight'), None
     except Exception as e:
-        print(f"WARNING: Notification claim unavailable (fail-open): {type(e).__name__}")
+        print(f"WARNING: Notification claim unavailable; send withheld: {type(e).__name__}")
         return 'unavailable', None
 
 
-def _finish_send_claim(keys, delivered, message_id=None):
-    """Mark a claim 'sent' (blocks re-sends for this cycle) or 'released' (a retry may send)."""
-    if not keys:
-        return
+def _finish_send_claim(claim, delivered, message_id=None):
+    """Mark an owned pending claim 'sent' (blocks re-sends for this cycle) or 'released'
+    (a retry may send). Conditioned on this execution's ownership token and pending status, so
+    an expired execution can never overwrite or release a newer execution's claim."""
+    if not claim:
+        return False
     try:
         from common.db import table
-        values = {':s': 'sent' if delivered else 'released'}
+        from botocore.exceptions import ClientError
+        keys = claim['keys']
+        values = {':s': 'sent' if delivered else 'released', ':o': claim['owner'], ':pending': 'pending'}
         expr = "SET claim_status = :s"
         if delivered and message_id:
             expr += ", provider_message_id = :m"
             values[':m'] = message_id
-        table.update_item(Key={'PK': keys[0], 'SK': keys[1]}, UpdateExpression=expr,
-                          ExpressionAttributeValues=values)
+        try:
+            table.update_item(Key={'PK': keys[0], 'SK': keys[1]}, UpdateExpression=expr,
+                              ConditionExpression="claim_owner = :o AND claim_status = :pending",
+                              ExpressionAttributeValues=values)
+            return True
+        except ClientError as ce:
+            if ce.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+                print("WARNING: Notification claim superseded by a newer execution; left unchanged.")
+                return False
+            raise
     except Exception as e:
         print(f"WARNING: Notification claim update failed: {type(e).__name__}")
+        return False
+
 
 def _resolve_potential_recipients_with_reasons(event_type, record, config):
     """
@@ -538,9 +556,9 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
         outcomes = []          # (recipient, result or None when skipped as duplicate)
         used_message_ids = set()
         for r in recipients:
-            claim_keys = None
+            claim = None
             if cycle_key:
-                claim_state, claim_keys = _acquire_send_claim(quota_company_id, request_id, event_type, cycle_key, r)
+                claim_state, claim = _acquire_send_claim(quota_company_id, request_id, event_type, cycle_key, r)
                 if claim_state in ('already_sent', 'in_flight'):
                     _write_ledger_entry(
                         request_id=request_id,
@@ -553,6 +571,23 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                         cycle_key=cycle_key
                     )
                     outcomes.append((r, None))
+                    continue
+                if claim_state == 'unavailable':
+                    # Storage/unexpected error: withhold this recipient's send (a later retry of
+                    # the same cycle can claim and send it); other recipients are unaffected.
+                    _write_ledger_entry(
+                        request_id=request_id,
+                        event_type=event_type,
+                        recipient=r,
+                        status='failed',
+                        provider='dedup',
+                        error_message='CLAIM_UNAVAILABLE: send withheld; retry later',
+                        record=record,
+                        cycle_key=cycle_key
+                    )
+                    outcomes.append((r, {"delivered": False, "mode": config.NOTIFICATION_MODE,
+                                         "provider": config.NOTIFICATION_PROVIDER, "message_id": None,
+                                         "message": "Notification not sent: delivery could not be safely recorded; retry later."}))
                     continue
 
             try:
@@ -575,7 +610,7 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                 message_id = None
             if message_id:
                 used_message_ids.add(message_id)
-            _finish_send_claim(claim_keys, bool(result.get('delivered')), message_id)
+            _finish_send_claim(claim, bool(result.get('delivered')), message_id)
             outcomes.append((r, result))
 
             # 6. Post-Dispatch Ledger Logging (one row per recipient attempt)

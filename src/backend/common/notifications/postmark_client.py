@@ -4,6 +4,7 @@ import urllib.request
 import urllib.error
 import boto3
 from .config import NotificationConfig
+from .address import single_mailbox
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +70,23 @@ class PostmarkClient:
         # 1. Handle Recipient Override for testing
         final_recipients = recipients
         if self.config.TEST_RECIPIENT_OVERRIDE:
-            print(f"NOTIFICATION_OVERRIDE: Overriding {recipients} with {self.config.TEST_RECIPIENT_OVERRIDE}")
+            print("NOTIFICATION_OVERRIDE: destination replaced by the configured test recipient.")
             final_recipients = [self.config.TEST_RECIPIENT_OVERRIDE]
+
+        # B1A: the intended recipient and the actual destination must each be exactly one
+        # valid mailbox (no embedded lists, malformed addresses or CR/LF injection).
+        intended = single_mailbox(recipients[0])
+        destination = single_mailbox(final_recipients[0])
+        if not intended or not destination:
+            logger.error("NOTIFICATION_REFUSED: destination is not exactly one valid mailbox.")
+            return {
+                "delivered": False,
+                "mode": mode,
+                "provider": provider,
+                "message": "Notification refused: recipient is not a single valid mailbox.",
+                "message_id": None
+            }
+        final_recipients = [destination]
 
         # 2. Prepare Safe Log Data (No full emails or bodies)
         recipient_domains = list(set([r.split('@')[-1] for r in final_recipients if '@' in r]))
