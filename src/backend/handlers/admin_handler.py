@@ -742,8 +742,6 @@ def handler(event, context):
                     ':qs': new_fields['quote_status'],
                     ':qr': new_fields['quote_revision'],
                     ':now': new_fields['updated_at'],
-                    ':exprev': expected_revision,
-                    ':sent': expected_status,
                     ':audit_entry': [audit_entry],
                     ':empty_list': [],
                 }

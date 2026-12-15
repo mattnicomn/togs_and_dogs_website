@@ -17,6 +17,7 @@ tests/backend/test_quote_accept_decline.py.
 import sys
 import os
 import json
+import re
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -48,6 +49,26 @@ class FakeTable:
         if self.raise_conditional:
             raise _ConditionalCheckFailedException("conditional check failed")
         return {}
+
+
+def _condition_guards(call):
+    """Resolve the boto3 ConditionExpression object into {attribute: required value}
+    exactly as DynamoDB will receive it, and return (guards, joined_with_and)."""
+    from boto3.dynamodb.conditions import ConditionExpressionBuilder
+    built = ConditionExpressionBuilder().build_expression(call['ConditionExpression'])
+    names, vals = built.attribute_name_placeholders, built.attribute_value_placeholders
+    pairs = re.findall(r'(#\w+) = (:\w+)', built.condition_expression)
+    guards = {names[n]: vals[v] for n, v in pairs}
+    return guards, ' AND ' in built.condition_expression
+
+
+def _assert_all_values_used(call):
+    """Every caller-supplied ExpressionAttributeValues key must be referenced by the
+    UpdateExpression (the condition object brings its own placeholders). DynamoDB
+    rejects unused values with a ValidationException."""
+    expr = call['UpdateExpression']
+    unused = [k for k in call['ExpressionAttributeValues'] if not re.search(re.escape(k) + r'(?![A-Za-z0-9_])', expr)]
+    assert unused == [], f"unused ExpressionAttributeValues: {unused}"
 
 
 def make_event(method, path, body=None, path_params=None, role='client',
@@ -154,8 +175,8 @@ class TestClientQuoteAccept:
         assert call['Key'] == {'PK': 'REQ#req-001', 'SK': 'CLIENT#client-001'}
         vals = call['ExpressionAttributeValues']
         assert vals[':qs'] == 'ACCEPTED'
-        assert vals[':exprev'] == 1
-        assert vals[':sent'] == 'SENT'
+        assert _condition_guards(call) == ({'quote_revision': 1, 'quote_status': 'SENT'}, True)
+        _assert_all_values_used(call)
         assert 'APPROVED' not in [str(v) for v in vals.values()]
 
     def test_accept_booking_ready_false_when_full_payment_unpaid(self, patched_auth):
@@ -279,9 +300,10 @@ class TestClientQuoteDecline:
         body = json.loads(resp['body'])
         assert body['quote_status'] == 'DECLINED'
         assert body['quote_revision'] == 1
-        vals = table.update_calls[0]['ExpressionAttributeValues']
-        assert vals[':qs'] == 'DECLINED'
-        assert vals[':sent'] == 'SENT'
+        call = table.update_calls[0]
+        assert call['ExpressionAttributeValues'][':qs'] == 'DECLINED'
+        assert _condition_guards(call) == ({'quote_revision': 1, 'quote_status': 'SENT'}, True)
+        _assert_all_values_used(call)
 
     def test_decline_with_reason_trimmed(self, patched_auth):
         table = FakeTable()
@@ -366,10 +388,17 @@ class TestAtomicConcurrency:
         _invoke(event, table, make_sent_request())
         call = table.update_calls[0]
         assert 'ConditionExpression' in call
-        vals = call['ExpressionAttributeValues']
-        # Both guard operands present: expected revision + SENT.
-        assert vals[':exprev'] == 1
-        assert vals[':sent'] == 'SENT'
+        # Both guards, ANDed, bound to the right attributes: expected revision + SENT.
+        assert _condition_guards(call) == ({'quote_revision': 1, 'quote_status': 'SENT'}, True)
+        _assert_all_values_used(call)
+
+    def test_accept_write_guard_uses_client_expected_revision(self, patched_auth):
+        table = FakeTable()
+        event = make_event('POST', '/client/quotes/req-001/accept',
+                           body={'expected_revision': 2},
+                           path_params={'requestId': 'req-001'})
+        _invoke(event, table, make_sent_request(quote_revision=2))
+        assert _condition_guards(table.update_calls[0]) == ({'quote_revision': 2, 'quote_status': 'SENT'}, True)
 
     def test_decline_write_conditions_on_revision_and_sent(self, patched_auth):
         table = FakeTable()
@@ -379,9 +408,9 @@ class TestAtomicConcurrency:
         _invoke(event, table, make_sent_request())
         call = table.update_calls[0]
         assert 'ConditionExpression' in call
-        vals = call['ExpressionAttributeValues']
-        assert vals[':exprev'] == 1
-        assert vals[':sent'] == 'SENT'
+        # Both guards, ANDed, bound to the right attributes: expected revision + SENT.
+        assert _condition_guards(call) == ({'quote_revision': 1, 'quote_status': 'SENT'}, True)
+        _assert_all_values_used(call)
 
 
 # ===========================================================================
