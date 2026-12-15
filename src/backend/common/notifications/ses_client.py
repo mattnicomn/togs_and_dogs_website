@@ -3,6 +3,7 @@ import json
 import logging
 from botocore.exceptions import ClientError
 from .config import NotificationConfig
+from .address import single_mailbox
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +30,37 @@ class SESClient:
         Returns: { "delivered": bool, "mode": str, "message": str }
         """
         mode = self.config.NOTIFICATION_MODE
+
+        # B1A: exactly one recipient per message (see PostmarkClient.send_email).
+        if not isinstance(recipients, (list, tuple)) or len(recipients) != 1:
+            logger.error("NOTIFICATION_REFUSED: a message must have exactly one recipient.")
+            return {
+                "delivered": False,
+                "mode": mode,
+                "provider": "ses",
+                "message": "Notification refused: exactly one recipient per message is required.",
+                "message_id": None
+            }
         
         # 1. Handle Recipient Override for testing
         final_recipients = recipients
         if self.config.TEST_RECIPIENT_OVERRIDE:
-            print(f"NOTIFICATION_OVERRIDE: Overriding {recipients} with {self.config.TEST_RECIPIENT_OVERRIDE}")
+            print("NOTIFICATION_OVERRIDE: destination replaced by the configured test recipient.")
             final_recipients = [self.config.TEST_RECIPIENT_OVERRIDE]
+
+        # B1A: exactly one valid mailbox per actual destination (see PostmarkClient).
+        intended = single_mailbox(recipients[0])
+        destination = single_mailbox(final_recipients[0])
+        if not intended or not destination:
+            logger.error("NOTIFICATION_REFUSED: destination is not exactly one valid mailbox.")
+            return {
+                "delivered": False,
+                "mode": mode,
+                "provider": "ses",
+                "message": "Notification refused: recipient is not a single valid mailbox.",
+                "message_id": None
+            }
+        final_recipients = [destination]
 
         # 2. Prepare Log Data
         log_payload = {
