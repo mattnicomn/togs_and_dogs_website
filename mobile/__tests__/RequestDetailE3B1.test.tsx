@@ -79,7 +79,13 @@ describe('E3B.1 RequestDetail visit-action safety', () => {
   });
 
   it('uses singular legacy identity without a route ID for Start and Complete', async () => {
-    const startView = await renderDetail({ request: request({ job_id: 'legacy' }), occurrence: occurrence({ job_id: 'legacy', legacy: true }) });
+    // B2: legacy single-visit bookings also need a recorded Start before Complete.
+    const notStarted = await renderDetail({ request: request({ job_id: 'legacy' }), occurrence: occurrence({ job_id: 'legacy', legacy: true }) });
+    expect(notStarted.queryByText('Complete Visit')).toBeNull();
+    expect(notStarted.getByText('Start Visit')).toBeTruthy();
+    await notStarted.unmount();
+
+    const startView = await renderDetail({ request: request({ job_id: 'legacy' }), occurrence: occurrence({ job_id: 'legacy', legacy: true, started_at: '2026-09-01T12:00:00Z' }) });
     await fireEvent.press(startView.getByText('Complete Visit'));
     await fireEvent.press(await startView.findByText('Confirm Mark Visit Completed?'));
     await waitFor(() => expect(mockCompleteJob).toHaveBeenCalledWith('legacy', 'req-1', ''));

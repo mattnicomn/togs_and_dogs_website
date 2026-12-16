@@ -26,7 +26,8 @@ describe('R2 VisitExecutionPanel', () => {
 
   test('staff starts then completes the exact visit', async () => {
     getAdminRequest.mockResolvedValueOnce(detail([job()]))
-      .mockResolvedValueOnce(detail([job({ started_at: '2030-01-05T09:00:00Z', status: 'IN_PROGRESS' })]))
+      // B2: the backend records Start as started_at and keeps the job ASSIGNED.
+      .mockResolvedValueOnce(detail([job({ started_at: '2030-01-05T09:00:00Z', status: 'ASSIGNED' })]))
       .mockResolvedValueOnce(detail([job({ status: 'COMPLETED' })]));
     startJob.mockResolvedValue({});
     completeJob.mockResolvedValue({});

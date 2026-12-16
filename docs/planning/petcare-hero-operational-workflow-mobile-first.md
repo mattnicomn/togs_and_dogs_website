@@ -1335,3 +1335,37 @@ explicitly out of scope here.
 Audit and plan only. No files changed other than this planning document. No
 backend/Terraform/mobile source change, no tests added, no Stripe interaction, no
 production mutation.
+
+## B2 visit execution rules (2026-12-16, source only)
+
+Backend `common/visit_execution.py` is the single authority; `admin_handler` start/complete
+call it with the server clock (UTC) and the business timezone `America/New_York`.
+
+- Schedule per visit = business-local `occurrence_date` + window from
+  `shared/constants/service-types.json` (MORNING 06:30-09:30, MIDDAY 10:30-15:30,
+  EVENING 18:00-21:30). OVERNIGHT = 21:00 to 07:00 next day. No window, legacy, ANYTIME or
+  AFTERNOON = the whole business day. DST is handled by the timezone rules.
+- Start: refused before the window start (409 `VISIT_NOT_YET_STARTABLE`); during the window =
+  `ON_TIME`; at or after the window end = allowed as `LATE` with a warning. `start_timing` is
+  stored on the JOB and in the audit entry.
+- Complete: needs ASSIGNED and a recorded `started_at` (409 `VISIT_NOT_STARTED`), including
+  legacy single-visit bookings. Conditional write; a concurrent duplicate is an idempotent
+  replay. Appends a `JOB_COMPLETED` audit entry. `started_at` / `completed_at` are tz-aware UTC
+  and never overwritten.
+- Refused: completed (`VISIT_ALREADY_COMPLETED`), cancelled (`VISIT_CANCELLED`), not assigned
+  (`VISIT_NOT_ASSIGNED`), unreadable schedule (`VISIT_SCHEDULE_UNKNOWN`). Previously 400.
+- Exact JOB selection, role and tenant checks are unchanged. No minimum duration, no overrides.
+- Reads add `execution` (UTC instants + business-local labels) and `start_timing` per visit.
+  Web `VisitExecutionPanel` and Android `RequestDetailScreen` read only these server values
+  (`visitExecution.js/.ts`, shared case table `shared/fixtures/visit-execution-ui-cases.json`);
+  device timezone is never used. The server re-checks every action.
+- Open decisions (not implemented): whole-day rule for legacy/ANYTIME services; any cutoff
+  for late starts (none applied); starting on a later date after a missed visit (allowed as
+  LATE today); parent booking status wording while a visit is started.
+
+### Android parity corrections (CP4/CP5 evidence)
+- Verified on Android: owner cancellation denial (CP5), cancellation-pending visibility,
+  staff Start/Complete (CP4), accepted-quote visibility.
+- Not verified on Android: cancellation approval, cancellation submission, quote acceptance.
+- B4 validation planning: evaluate native Android UI automation (Maestro or Espresso against
+  the local SDK emulator) as part of B4; no framework installed yet. B3/B4 scope unchanged.

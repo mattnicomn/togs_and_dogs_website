@@ -1152,11 +1152,11 @@ acceptance in `test_tenant_alpha` proves the code path but not the Togs & Dogs c
 |---|---|---|
 | Customer intake (web public, client portal, Android) | Yes (pet selection flag OFF) | **Not yet** |
 | Meet & greet (schedule, verify) | Yes (web, Android) | **Not yet** |
-| Quotes (draft, send, client accept/decline) | Yes (web, Android S1) | **Not yet** (the M4-C controlled client-decline acceptance of 2026-10-21 predates this release) |
+| Quotes (draft, send, client accept/decline) | Yes (web, Android S1) | **Partial**: Android accepted-quote visibility verified; Android quote acceptance not verified |
 | Approval | Yes (web E2 Approve & Open Scheduler; Android) | **Not yet** |
 | Staff assignment | Yes (web, Android) | **Not yet** |
-| Visits Start/Complete | Yes (Android `owner`/`admin`/`staff`; backend E3A) | **Not yet** |
-| Cancellation request and decision | Yes (backend B-5, web WEB-CANCEL-1, Android S2 + PR #91) | **Partial**: DENY owner path accepted in Alpha (B-6); APPROVE not run; `tog_and_dogs` not run |
+| Visits Start/Complete | Yes (Android `owner`/`admin`/`staff`; backend E3A; B2 schedule rules in source, not deployed) | **Partial**: Android staff Start/Complete verified in CP4 |
+| Cancellation request and decision | Yes (backend B-5, web WEB-CANCEL-1, Android S2 + PR #91) | **Partial**: Android owner denial and cancellation-pending visibility verified (CP5); Android approval and submission not verified |
 | Notifications (Postmark email, SNS staff SMS) | Yes; **live** (`NOTIFICATIONS_ENABLED=true`, no test-recipient override) | **Not yet**: any test must use owner-controlled recipients |
 | Google Calendar sync/cleanup | Yes; `tog_and_dogs` provider configured (Alpha has none) | **Not yet** |
 | Payments | MANUAL_EXTERNAL route live (W3-C2, Alpha); Stripe sandbox only | Out of pilot DONE unless the owner adds it |

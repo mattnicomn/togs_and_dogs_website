@@ -55,6 +55,8 @@ def make_job(job_id="job-1", status="ASSIGNED", worker_id=STAFF_EMAIL, **overrid
         "status": status,
         "worker_id": worker_id,
         "worker_name": "Assigned Sitter",
+        # B2: a past scheduled date, so Start is eligible (recorded as a late start).
+        "start_date": "2020-01-06",
         "audit_log": [{"action": "WORKER_ASSIGNED"}],
     }
     job.update(overrides)
@@ -127,7 +129,8 @@ def test_assigned_staff_start_is_atomic_and_has_no_external_or_parent_side_effec
     mock_table.update_item.assert_called_once()
     call = mock_table.update_item.call_args.kwargs
     assert call["Key"] == {"PK": "JOB#job-1", "SK": f"REQ#{REQUEST_ID}"}
-    assert call["ConditionExpression"] == "attribute_not_exists(started_at) AND #stat = :assigned"
+    assert call["ConditionExpression"] == (
+        "attribute_not_exists(started_at) AND attribute_not_exists(completed_at) AND #stat = :assigned")
     assert call["ExpressionAttributeValues"][":assigned"] == "ASSIGNED"
     assert "#stat" not in call["UpdateExpression"]
     assert call["ExpressionAttributeValues"][":sat"] == body["started_at"]
@@ -139,6 +142,9 @@ def test_assigned_staff_start_is_atomic_and_has_no_external_or_parent_side_effec
         "updated_by": STAFF_EMAIL,
         "job_id": "job-1",
         "request_id": REQUEST_ID,
+        "start_timing": "LATE",
+        "scheduled_start": "2020-01-06T05:00:00+00:00",
+        "scheduled_end": "2020-01-07T05:00:00+00:00",
     }
     assert not any(call_arg.kwargs.get("Key", {}).get("PK", "").startswith("REQ#") for call_arg in mock_table.update_item.call_args_list)
     calendar.assert_not_called()
@@ -185,8 +191,11 @@ def test_start_blocks_terminal_jobs_without_start_metadata(status):
     ) as mock_table:
         response = admin_handler(start_event(), None)
 
-    assert response["statusCode"] == 400
-    assert response_body(response)["error"] == f"Cannot start job in status: {status}"
+    # B2: stable 409 codes with user-facing explanations.
+    assert response["statusCode"] == 409
+    assert response_body(response)["code"] == {
+        "COMPLETED": "VISIT_ALREADY_COMPLETED", "CANCELLED": "VISIT_CANCELLED",
+    }.get(status, "VISIT_NOT_ASSIGNED")
     mock_table.update_item.assert_not_called()
 
 
@@ -197,7 +206,8 @@ def test_start_does_not_broaden_beyond_canonical_assigned(status):
     ) as mock_table:
         response = admin_handler(start_event(), None)
 
-    assert response["statusCode"] == 400
+    assert response["statusCode"] == 409
+    assert response_body(response)["code"] == "VISIT_NOT_ASSIGNED"
     mock_table.update_item.assert_not_called()
 
 
@@ -262,9 +272,15 @@ def test_complete_remains_compatible_with_or_without_start_metadata(with_start):
     ), patch("handlers.admin_handler.log_action"):
         response = admin_handler(event, None)
 
-    assert response["statusCode"] == 200
-    assert response_body(response)["status"] == "COMPLETED"
-    assert mock_table.update_item.call_count == 2
+    # B2: completion requires a recorded start (previously allowed without one).
+    if with_start:
+        assert response["statusCode"] == 200
+        assert response_body(response)["status"] == "COMPLETED"
+        assert mock_table.update_item.call_count == 2
+    else:
+        assert response["statusCode"] == 409
+        assert response_body(response)["code"] == "VISIT_NOT_STARTED"
+        mock_table.update_item.assert_not_called()
 
 
 def invoke_exact_read(parent, jobs, role="admin", email="admin@example.com"):
