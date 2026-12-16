@@ -4,6 +4,7 @@ import { COLORS } from '../theme/colors';
 import { ConfirmationModal } from './ConfirmationModal';
 import { getAdminRequest, processCancellationDecision } from '../api/client';
 import type { CancellationDecision, SyncFailureEntry } from '../types';
+import { formatFollowupFailure } from '../utils/cancellationFollowups';
 
 /**
  * S2 / D-4: owner/admin cancellation decision (Approve / Deny a client's cancellation request).
@@ -86,14 +87,8 @@ const requestFingerprint = (r: any) =>
 
 const syncFailures = (r: any): SyncFailureEntry[] => (Array.isArray(r?.sync_failures) ? r.sync_failures : []);
 
-const describeSyncFailure = (f: SyncFailureEntry) => {
-  const type = f?.type === 'GOOGLE_CALENDAR'
-    ? 'Google Calendar cleanup'
-    : f?.type === 'SNS_NOTIFICATION'
-      ? 'Staff notification'
-      : (f?.type || 'Follow-up step');
-  return `${type} failed${f?.error ? `: ${String(f.error).slice(0, 200)}` : ''}`;
-};
+// B1B: allowlisted label + fixed safe message; stored `error` text is never rendered.
+const describeSyncFailure = (f: SyncFailureEntry) => formatFollowupFailure(f);
 
 type Phase = 'idle' | 'loading' | 'ready' | 'failed' | 'ineligible' | 'decided';
 

@@ -261,9 +261,34 @@ describe('WEB-CANCEL-1 cancellation decision modal', () => {
     await choose('Approve Cancellation');
     getAdminRequest.mockResolvedValueOnce(pending()).mockResolvedValueOnce(pending({ status: 'CANCELLED' }));
     await choose('Confirm Approve Cancellation');
-    expect(await screen.findByText(/GOOGLE_CALENDAR failed: API timeout/)).toBeTruthy();
-    expect(screen.getByText(/SNS_NOTIFICATION failed: SNS down/)).toBeTruthy();
+    // B1B: allowlisted label + fixed safe message; the server `error` text is never shown.
+    expect(await screen.findByText(/Google Calendar cleanup: A calendar event could not be removed\./)).toBeTruthy();
+    expect(screen.getByText(/Staff text alert: The staff text alert could not be sent\./)).toBeTruthy();
+    expect(screen.queryByText(/API timeout/)).toBeNull();
+    expect(screen.queryByText(/SNS down/)).toBeNull();
     expect(screen.queryByText(/delivery is not confirmed/)).toBeNull();
+  });
+
+  it('B1B: legacy raw exception text, ARNs and unknown types are never rendered', async () => {
+    const raw = 'User: arn:aws:sts::358604342897:assumed-role/x is not authorized on arn:aws:sns:us-east-1:358604342897:t';
+    getAdminRequest.mockResolvedValue(pending());
+    processCancellationDecision.mockResolvedValue({
+      message: 'Cancellation request approved.',
+      warnings: [
+        { type: 'SNS_NOTIFICATION', error: `SNS notification failed: ${raw}` },
+        { type: 'NOTIFICATION', code: 'NOTIFICATION_PARTIAL', error: raw },
+        { type: '<img src=x onerror=alert(1)>', error: raw },
+        'not-an-object',
+      ],
+    });
+    renderModal();
+    await choose('Approve Cancellation');
+    getAdminRequest.mockResolvedValueOnce(pending()).mockResolvedValueOnce(pending({ status: 'CANCELLED' }));
+    await choose('Confirm Approve Cancellation');
+    expect(await screen.findByText(/Staff text alert: The staff text alert could not be sent\./)).toBeTruthy();
+    expect(screen.getByText(/Cancellation email: Some cancellation emails could not be sent\./)).toBeTruthy();
+    expect(screen.getAllByText(/Follow-up step: A follow-up step did not complete\./)).toHaveLength(2);
+    expect(document.body.textContent).not.toMatch(/arn:|358604342897|User:|onerror/);
   });
 
   it('a success whose reconcile read disagrees is flagged, not reported as done', async () => {

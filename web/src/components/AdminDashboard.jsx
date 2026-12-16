@@ -25,6 +25,7 @@ import ClientDetailDrawer from './ClientDetailDrawer';
 import ClientProfileCard from './ClientProfileCard';
 import StaffProfileCard from './StaffProfileCard';
 import '../Admin.css';
+import { formatFollowupFailure } from '../utils/cancellationFollowups';
 
 // ---------------------------------------------------------------------------
 // WEB-CANCEL-1: owner/admin cancellation decision (explicit Approve / Deny / Dismiss).
@@ -283,7 +284,8 @@ export const CancellationDecisionModal = ({ request, role, onClose }) => {
         lines.push('The latest booking state could not be loaded. Refresh the list to confirm the current status.');
       }
       const warnings = Array.isArray(response?.warnings) ? response.warnings : [];
-      warnings.forEach(w => lines.push(`⚠️ ${w?.type || 'Follow-up step'} failed${w?.error ? `: ${String(w.error).slice(0, 200)}` : ''}`));
+      // B1B: allowlisted label + fixed safe message; server `error` text is never rendered.
+      warnings.forEach(w => lines.push(`⚠️ ${formatFollowupFailure(w)}`));
       if (decision === 'APPROVE' && warnings.length === 0) {
         lines.push('Calendar cleanup and staff notification are best-effort. No failures were reported, but delivery is not confirmed.');
       }
