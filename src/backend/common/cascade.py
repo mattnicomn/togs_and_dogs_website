@@ -47,7 +47,9 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
         require_existing: BE-CANCEL-1A opt-in guard. When True, a referenced JOB that does
             not exist is never written (UpdateItem would otherwise create a stub JOB), every
             write is conditioned on the JOB still existing, and a JOB that became COMPLETED
-            after it was read is not overwritten. Missing JOB ids are reported in
+            after it was read is not overwritten. B1B: in this mode a JOB with a populated
+            ``completed_at`` is treated as COMPLETED (preserved), and the conditional write
+            also refuses a JOB whose ``completed_at`` became populated after the read. Missing JOB ids are reported in
             ``missing_job_ids``. Default False keeps the legacy behaviour for other callers.
 
     Returns:
@@ -83,6 +85,10 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
                 missing_job_ids.append(job_id)
                 continue
             current_job_status = job_record.get('status', 'JOB_CREATED') if job_record else 'JOB_CREATED'
+            # B1B (require_existing / cancellation only): a visit with completed_at is
+            # completed history even if its status is inconsistent; never overwrite it.
+            if require_existing and job_record and job_record.get('completed_at'):
+                current_job_status = 'COMPLETED'
 
             # Build update expression
             expr_attr_names = {}
@@ -114,8 +120,14 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
                 # read) and, when we are changing status, must not have become COMPLETED.
                 condition = "attribute_exists(PK)"
                 if current_job_status != 'COMPLETED':
-                    condition += " AND (attribute_not_exists(#stat) OR #stat <> :completed)"
+                    # B1B: also refuse if completed_at became populated after the read.
+                    condition += (" AND (attribute_not_exists(#stat) OR #stat <> :completed)"
+                                  " AND (attribute_not_exists(#cat) OR attribute_type(#cat, :nul)"
+                                  " OR #cat = :blank)")
                     expr_attr_vals[":completed"] = 'COMPLETED'
+                    expr_attr_vals[":nul"] = 'NULL'
+                    expr_attr_vals[":blank"] = ''
+                    expr_attr_names["#cat"] = "completed_at"
                 guard = {"ConditionExpression": condition}
 
             table.update_item(

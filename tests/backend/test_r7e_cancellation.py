@@ -47,6 +47,7 @@ def mock_get_item(pk, sk):
                 "PK": pk,
                 "company_id": "tog_and_dogs",
                 "SK": sk,
+                "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
                 "google_event_id": "child_event_1",
             }
         if req_id == "job-2":
@@ -54,6 +55,7 @@ def mock_get_item(pk, sk):
                 "PK": pk,
                 "company_id": "tog_and_dogs",
                 "SK": sk,
+                "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
                 # Missing google_event_id to test failure resilience
             }
 

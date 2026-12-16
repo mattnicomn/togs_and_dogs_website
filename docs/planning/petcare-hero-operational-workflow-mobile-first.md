@@ -161,11 +161,18 @@ Current reality (classification per step):
     allowlisted labels and fixed messages.
   - An unsuccessful or partial `notify_event` result adds `NOTIFICATION_FAILED` /
     `NOTIFICATION_PARTIAL`; the cancellation stays committed and nothing is resent.
-  - Calendar cleanup never deletes a COMPLETED visit's event (status `COMPLETED` or
-    `completed_at`) or clears its id, even when the id is shared with the parent; a
-    missing/unverifiable visit preserves the parent's own event
-    (`CALENDAR_CLEANUP_SKIPPED`); another tenant's child is never touched. Applies to
-    approval and same-decision replay.
+  - A visit is completed when its status is `COMPLETED` or `completed_at` is set. The
+    cancellation cascade (`common/cascade.py`, `require_existing` mode used only by
+    cancellation) never overwrites such a visit, and its conditional write also refuses a
+    visit whose `completed_at` was set after the read.
+  - Calendar cleanup re-reads the visits after the cascade and removes only the events of
+    visits confirmed `CANCELLED`. A completed visit's event and id are kept, even when the
+    id is shared with the parent or another visit. A visit that failed to cancel, is
+    missing, or has a missing/unknown status keeps its event, the parent's own event is
+    kept too, and `CALENDAR_CLEANUP_SKIPPED` is reported. When a completed visit exists,
+    the parent's event is kept unless it is a cancelled visit's own event. Another
+    tenant's child is never touched. A same-decision replay re-runs the cascade and
+    cleanup, so events withheld after a failure are removed once the visits cancel.
   - `updated_at` is set on the request and decision writes; the approval audit records
     the actual pre-cancellation status.
   - Partial-cancellation presentation stays in B3: the client list already exposes

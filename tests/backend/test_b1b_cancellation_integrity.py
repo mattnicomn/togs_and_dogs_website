@@ -314,3 +314,127 @@ def test_denial_and_new_cycle_behaviour_unchanged(env):
     assert item['cancellation_request_id'] != first_cycle
     assert 'cancellation_decision' not in item
     assert body_of(decide('t3', 'APPROVE'))['new_status'] == 'CANCELLED'
+
+
+# --- final review: completed_at preservation and cascade-failure calendar safety ----------------
+
+class _StaleOrFailingJobTable:
+    """Wraps the moto table for common.cascade: serves a stale JOB snapshot and/or fails
+    writes for chosen JOB PKs (a read-then-write race or a partial cascade failure)."""
+
+    def __init__(self, table, stale=None, failing=()):
+        self._table, self._stale, self._failing = table, stale or {}, set(failing)
+
+    def get_item(self, **kw):
+        pk = kw['Key']['PK']
+        if pk in self._stale:
+            return {'Item': dict(self._stale[pk])}
+        return self._table.get_item(**kw)
+
+    def update_item(self, **kw):
+        if kw['Key']['PK'] in self._failing:
+            raise RuntimeError(RAW_ARN)
+        return self._table.update_item(**kw)
+
+
+def test_completed_at_with_inconsistent_status_is_never_cancelled(env):
+    env.seed('f1', status='CANCELLATION_REQUESTED', prior='ASSIGNED', jobs=[('j1', 'ASSIGNED', 'w1')])
+    item = env.job('j1', 'f1')
+    item.update(google_event_id='evt-done', completed_at='2026-12-15T03:00:57+00:00', visit_notes='done')
+    env.table.put_item(Item=item)
+    decide('f1', 'APPROVE')
+    job = env.job('j1', 'f1')
+    assert job['status'] == 'ASSIGNED'                      # completed history not overwritten
+    assert job['completed_at'] == '2026-12-15T03:00:57+00:00' and job['visit_notes'] == 'done'
+    assert job['google_event_id'] == 'evt-done'
+    assert _deleted_ids(env) == []
+
+
+def test_conditional_write_refuses_visit_completed_after_the_read(env):
+    env.seed('f2', status='CANCELLATION_REQUESTED', prior='ASSIGNED', jobs=[('j1', 'ASSIGNED', 'w1')])
+    stale = env.job('j1', 'f2')                             # read before completion
+    item = dict(stale)
+    item.update(google_event_id='evt-done', completed_at='2026-12-15T03:00:57+00:00')
+    env.table.put_item(Item=item)                           # completed after the read
+    with patch('common.cascade.table', _StaleOrFailingJobTable(env.table, stale={'JOB#j1': stale})):
+        b = body_of(decide('f2', 'APPROVE'))
+    job = env.job('j1', 'f2')
+    assert job['status'] == 'ASSIGNED' and job['completed_at']
+    assert 'JOB_CASCADE' in {w['type'] for w in b['warnings']}
+    assert _deleted_ids(env) == []
+    _assert_safe(b)
+
+
+def test_partial_cascade_failure_keeps_unconfirmed_visit_event_then_replay_cleans(env):
+    env.notify.return_value = {'success': True, 'message': 'Email sent.'}
+    env.seed('f3', status='CANCELLATION_REQUESTED', prior='ASSIGNED', google_event_id='evt-parent',
+             jobs=[('j1', 'ASSIGNED', 'w1'), ('j2', 'ASSIGNED', 'w1')])
+    _set_job_event(env, 'j1', 'f3', 'evt-fail')
+    _set_job_event(env, 'j2', 'f3', 'evt-ok')
+    with patch('common.cascade.table', _StaleOrFailingJobTable(env.table, failing={'JOB#j1'})):
+        b = body_of(decide('f3', 'APPROVE'))
+    assert _deleted_ids(env) == ['evt-ok']
+    assert env.job('j1', 'f3')['status'] == 'ASSIGNED'
+    assert env.job('j1', 'f3')['google_event_id'] == 'evt-fail'
+    assert env.req('f3')['google_event_id'] == 'evt-parent'        # parent kept while ambiguous
+    codes = [w['code'] for w in b['warnings']]
+    assert 'JOB_CASCADE_FAILED' in codes and 'CALENDAR_CLEANUP_SKIPPED' in codes
+    _assert_safe(b)
+    replay = body_of(decide('f3', 'APPROVE'))                       # reconciliation path
+    assert replay['idempotent_replay'] is True and replay['warnings'] == []
+    assert sorted(_deleted_ids(env)) == ['evt-fail', 'evt-ok', 'evt-parent']
+    assert env.job('j1', 'f3')['status'] == 'CANCELLED'
+    assert env.notify.call_count == 1
+
+
+def test_cascade_exception_keeps_every_event_then_replay_cleans(env):
+    env.seed('f4', status='CANCELLATION_REQUESTED', prior='ASSIGNED', google_event_id='evt-parent',
+             jobs=[('j1', 'ASSIGNED', 'w1')])
+    _set_job_event(env, 'j1', 'f4', 'evt-open')
+    with patch('common.cascade.cascade_status_to_job', side_effect=RuntimeError(RAW_ARN)):
+        b = body_of(decide('f4', 'APPROVE'))
+    assert _deleted_ids(env) == []
+    assert env.req('f4')['status'] == 'CANCELLED'
+    assert {'JOB_CASCADE_FAILED', 'CALENDAR_CLEANUP_SKIPPED'} <= {w['code'] for w in b['warnings']}
+    _assert_safe(b)
+    decide('f4', 'APPROVE')
+    assert sorted(_deleted_ids(env)) == ['evt-open', 'evt-parent']
+
+
+@pytest.mark.parametrize("status", [None, '', 'ASSIGNED', 'JOB_CREATED', 'ARCHIVED', 'WEIRD'])
+def test_visit_not_confirmed_cancelled_keeps_its_and_parent_event(env, status):
+    env.seed('f5', status='CANCELLATION_REQUESTED', prior='ASSIGNED', google_event_id='evt-parent',
+             jobs=[('j1', 'ASSIGNED', 'w1')])
+    item = env.job('j1', 'f5')
+    item['google_event_id'] = 'evt-unconfirmed'
+    if status is None:
+        item.pop('status', None)
+    else:
+        item['status'] = status
+    env.table.put_item(Item=item)
+    with patch('common.cascade.cascade_status_to_job', return_value={'success': True}):
+        b = body_of(decide('f5', 'APPROVE'))
+    assert _deleted_ids(env) == []
+    assert [w['code'] for w in b['warnings']] == ['CALENDAR_CLEANUP_SKIPPED']
+
+
+def test_shared_id_between_completed_and_cancelled_visits_is_kept(env):
+    env.seed('f6', status='CANCELLATION_REQUESTED', prior='ASSIGNED', completed_count=1, jobs=[
+        ('j1', 'COMPLETED', 'w1'), ('j2', 'ASSIGNED', 'w1'), ('j3', 'ASSIGNED', 'w1')])
+    _set_job_event(env, 'j1', 'f6', 'evt-shared')
+    _set_job_event(env, 'j2', 'f6', 'evt-shared')
+    _set_job_event(env, 'j3', 'f6', 'evt-own')
+    decide('f6', 'APPROVE')
+    assert _deleted_ids(env) == ['evt-own']
+    assert env.job('j1', 'f6')['google_event_id'] == 'evt-shared'
+    assert env.job('j2', 'f6')['google_event_id'] == 'evt-shared'
+
+
+def test_parent_event_kept_when_a_visit_is_completed(env):
+    env.seed('f7', status='CANCELLATION_REQUESTED', prior='ASSIGNED', google_event_id='evt-parent',
+             completed_count=1, jobs=[('j1', 'COMPLETED', 'w1'), ('j2', 'ASSIGNED', 'w1')])
+    _set_job_event(env, 'j2', 'f7', 'evt-open')
+    b = body_of(decide('f7', 'APPROVE'))
+    assert _deleted_ids(env) == ['evt-open']
+    assert env.req('f7')['google_event_id'] == 'evt-parent'
+    assert b['warnings'] == []

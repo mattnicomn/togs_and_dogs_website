@@ -482,9 +482,12 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     B1B calendar preservation: the events of COMPLETED visits are never deleted and their
     stored ids are kept, even when the same event id is also recorded on the parent booking
     or another record. A visit is completed when its status is COMPLETED or it has
-    completed_at. A visit whose record is missing/unreadable or whose status is not a string
-    makes the parent booking's own event ambiguous, so that event is preserved too and
-    CALENDAR_CLEANUP_SKIPPED is reported. A child record of another tenant is never touched
+    completed_at. Only a visit confirmed CANCELLED (re-read after the cascade) has its
+    event removed. A visit that is missing, unreadable, or whose status is anything else
+    (cascade failure, missing or unknown status) keeps its event and makes the parent's
+    own event ambiguous, so that is kept too and CALENDAR_CLEANUP_SKIPPED is reported. When
+    a completed visit exists, the parent's event is kept unless it is a confirmed cancelled
+    visit's own event. A child record of another tenant is never touched
     (CALENDAR_TENANT_MISMATCH); the parent's own, tenant-validated event is still cleaned.
     """
     # 1. Job cascade (separately fallible).
@@ -515,7 +518,9 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
 
     event_to_records = {}   # deletable event id -> records whose stored id is cleared after delete
     protected_ids = set()   # event ids that must never be deleted (completed / unverifiable visits)
-    ambiguous = False
+    ambiguous = False       # a visit is missing, unverifiable or not confirmed CANCELLED
+    ambiguous_kept = False  # an event was actually kept because of that ambiguity
+    has_completed = False
 
     for jid in job_ids:
         job_item = get_item(f"JOB#{jid}", f"REQ#{request_id}")
@@ -532,11 +537,18 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             continue
         job_status = job_item.get('status')
         is_completed = job_status == 'COMPLETED' or bool(job_item.get('completed_at'))
-        if is_completed or (job_status is not None and not isinstance(job_status, str)):
-            if not is_completed:
-                ambiguous = True    # unverifiable status: keep its event and the parent's
+        if is_completed:
+            has_completed = True
             if jid_event_id:
                 protected_ids.add(jid_event_id)
+            continue
+        if job_status != 'CANCELLED':
+            # Not a confirmed cancelled visit (cascade failed, status missing/unknown):
+            # keep its event and the parent's, and report the skip.
+            ambiguous = True
+            if jid_event_id:
+                protected_ids.add(jid_event_id)
+                ambiguous_kept = True
             continue
         if jid_event_id:
             event_to_records.setdefault(jid_event_id, []).append({
@@ -549,14 +561,25 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             completed_count = int(item.get('completed_count') or 0)
         except (TypeError, ValueError):
             completed_count = 1   # unverifiable -> treat as possibly completed
-        if ambiguous or (not job_ids and completed_count > 0):
+        if ambiguous:
+            # The parent's event may belong to an unconfirmed visit: keep it.
+            protected_ids.add(parent_event_id)
+            ambiguous_kept = True
+        elif not job_ids and completed_count > 0:
+            # Parent-only booking with a completion: its event cannot be attributed.
             protected_ids.add(parent_event_id)
             note_failure('GOOGLE_CALENDAR', 'CALENDAR_CLEANUP_SKIPPED')
+        elif (has_completed or completed_count > 0) and parent_event_id not in event_to_records:
+            # A completed visit exists and the parent's event is not a confirmed
+            # cancelled visit's own event: it may represent completed history, keep it.
+            protected_ids.add(parent_event_id)
         else:
             event_to_records.setdefault(parent_event_id, []).append({
                 "PK": f"REQ#{request_id}",
                 "SK": f"CLIENT#{client_id}"
             })
+    if ambiguous_kept:
+        note_failure('GOOGLE_CALENDAR', 'CALENDAR_CLEANUP_SKIPPED')
 
     for preserved in protected_ids:
         event_to_records.pop(preserved, None)
