@@ -66,6 +66,8 @@ def body_of(res):
 def env(monkeypatch):
     monkeypatch.setenv('TENANT_RESOLUTION_MODE', 'multi')
     monkeypatch.delenv('STAFF_COORDINATION_SNS_ARN', raising=False)
+    # B1B: staff SMS is off by default; these BE-CANCEL-1 cases cover the enabled path.
+    monkeypatch.setenv('STAFF_SMS_ENABLED', 'true')
     with mock_aws():
         table = boto3.resource('dynamodb', region_name='us-east-1').create_table(
             TableName='be-cancel-1',
@@ -845,7 +847,9 @@ def test_26_missing_referenced_job_is_never_created(env):
     assert env.job('j3', 'c26')['status'] == 'COMPLETED'        # completed preserved
     kinds = [w['type'] for w in body_of(res)['warnings']]
     assert kinds == ['JOB_MISSING']
-    assert 'j-ghost' in body_of(res)['warnings'][0]['error']
+    # B1B: a stable code with a fixed safe message; record ids stay in the server log.
+    assert body_of(res)['warnings'][0]['code'] == 'JOB_MISSING'
+    assert 'j-ghost' not in body_of(res)['warnings'][0]['error']
     assert [f['type'] for f in env.req('c26')['sync_failures']] == ['JOB_MISSING']
     # Replay keeps it missing and still sends nothing twice.
     replay = decide('c26', 'APPROVE')

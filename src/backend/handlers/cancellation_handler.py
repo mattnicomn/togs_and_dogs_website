@@ -11,9 +11,24 @@ from common.status import RequestStatus, is_valid_transition
 from common.google_calendar import delete_event
 from common.audit import log_action
 from common.notifications.service import notify_event
+from common.followup_failures import followup_failure, redact_for_log
+from common.tenant_read_scope import record_belongs_to_company
 
 # SNS client
 sns = boto3.client('sns')
+
+
+def _staff_sms_enabled():
+    """B1B: staff SMS (SNS) is OFF unless STAFF_SMS_ENABLED is exactly 'true'."""
+    return os.environ.get('STAFF_SMS_ENABLED', 'false').strip().lower() == 'true'
+
+
+def _log_failure(code, exc):
+    """Sanitized diagnostic log: stable code, exception class and redacted detail only."""
+    detail = redact_for_log(exc) if exc is not None else ''
+    print(json.dumps({"event": "CANCELLATION_FOLLOWUP_FAILED", "code": code,
+                      "error_type": type(exc).__name__ if isinstance(exc, BaseException) else None,
+                      "detail": detail}))
 
 # ---------------------------------------------------------------------------
 # BE-CANCEL-1: cancellation decision safety contract
@@ -104,8 +119,8 @@ def handler(event, context):
         return bad_request("Invalid endpoint for cancellation management", event)
 
     except Exception as e:
-        print(f"Cancellation Handler Error: {str(e)}")
-        return internal_error(str(e), event)
+        print(f"Cancellation Handler Error: {type(e).__name__}: {redact_for_log(e)}")
+        return internal_error("An unexpected error occurred while processing the cancellation.", event)
 
 def handle_customer_request(body, event):
     request_id = body.get('request_id')
@@ -186,7 +201,7 @@ def handle_customer_request(body, event):
     names = {"#stat": "status", "#cyc": CYCLE_ATTR}
     set_parts = [
         "#stat = :s", "cancellation_reason = :r", "cancellation_requested_at = :t",
-        "cancellation_requested_by = :b",
+        "cancellation_requested_by = :b", "updated_at = :t",
         "audit_log = list_append(if_not_exists(audit_log, :empty_list), :a)",
     ]
     remove_parts = []
@@ -228,7 +243,7 @@ def handle_customer_request(body, event):
             return _conflict(CODE_STATE_CHANGED,
                              "This booking changed while the cancellation request was being recorded. Reload and try again.",
                              event)
-        print(f"Error recording cancellation request: {e}")
+        print(f"Error recording cancellation request: {type(e).__name__}: {redact_for_log(e)}")
         return internal_error("Failed to record cancellation request", event)
 
     return success({
@@ -314,14 +329,21 @@ def handle_admin_decision(body, event):
 
     ts = datetime.now(timezone.utc).isoformat()
     actor = (_get_claims(event).get('email') or _get_claims(event).get('username') or 'ADMIN')
-    
+
+    # B1B: the audit records the booking's actual pre-cancellation status for both
+    # decisions (APPROVE does not restore it, so it is not part of the write condition).
+    captured_prior = item.get(PRIOR_STATUS_ATTR)
+    if not (isinstance(captured_prior, str) and captured_prior in RESTORABLE_PRIOR_STATUSES):
+        captured_prior = None
+    audit_prior = prior_status if decision == 'DENY' else captured_prior
+
     audit_entry = {
         "status": new_status,
         "timestamp": ts,
         "by": "ADMIN",
         "actor": actor,
         "decision": decision,
-        "prior_status": prior_status,
+        "prior_status": audit_prior,
         "note": note,
         "sync_failures": []
     }
@@ -353,6 +375,7 @@ def handle_admin_decision(body, event):
         "SET #stat = :s, cancellation_decision = :d, cancellation_decision_result_status = :s, "
         "cancellation_decision_at = :t, cancellation_decision_by = :b, "
         "cancellation_decision_actor = :actor, cancellation_decision_note = :n, "
+        "updated_at = :t, "
         "audit_log = list_append(if_not_exists(audit_log, :empty_list), :a)"
     )
     if bound_cycle is not None:
@@ -375,16 +398,18 @@ def handle_admin_decision(body, event):
     except Exception as e:
         if _is_conditional_failure(e):
             return _reconcile_decision(request_id, client_id, decision, event, expected_cycle)
-        print(f"Error updating cancellation decision: {e}")
+        print(f"Error updating cancellation decision: {type(e).__name__}: {redact_for_log(e)}")
         return internal_error("Failed to update cancellation decision", event)
 
     # ---- The decision is committed. Everything below is separately fallible and is
     # ---- NOT atomic with the decision; failures are recorded, never hidden.
     warnings = []
 
-    def note_failure(kind, message):
-        record_sync_failure(request_id, client_id, kind, message)
-        warnings.append({"type": kind, "error": message})
+    def note_failure(kind, code, exc=None):
+        entry = followup_failure(kind, code)
+        _log_failure(entry["code"], exc)
+        record_sync_failure(request_id, client_id, entry)
+        warnings.append(entry)
 
     try:
         log_action(
@@ -395,10 +420,10 @@ def handle_admin_decision(body, event):
             previous_status=item.get('status'),
             new_status=new_status,
             metadata={"client_name": item.get('client_name'), "pet_names": item.get('pet_names'),
-                      "decision": decision, "note": note, "prior_status": prior_status}
+                      "decision": decision, "note": note, "prior_status": audit_prior}
         )
     except Exception as ex:
-        note_failure("AUDIT_LOG", f"Audit log write failed: {ex}")
+        note_failure("AUDIT_LOG", "AUDIT_LOG_FAILED", ex)
 
     message_id = None
     calendar_msg = ""
@@ -408,19 +433,25 @@ def handle_admin_decision(body, event):
 
         # Non-idempotent steps: only the invocation that won the decision write runs
         # them, so a replay can never send a duplicate SNS or notification.
+        # B1B: staff SMS is OFF by default (STAFF_SMS_ENABLED); when off there is no
+        # publish attempt, no SMS warning and no message id. Email is independent.
         worker_id = item.get('worker_id')
-        if worker_id:
+        if worker_id and _staff_sms_enabled():
             try:
                 message_id = notify_worker(worker_id, item)
             except Exception as ex:
-                fail_msg = f"SNS notification failed: {str(ex)}"
-                print(fail_msg)
-                note_failure("SNS_NOTIFICATION", fail_msg)
+                note_failure("SNS_NOTIFICATION", "SMS_NOTIFICATION_FAILED", ex)
 
+        # B1B: a delivered-to-nobody or partial email result is reported truthfully as a
+        # sanitized warning; the committed cancellation is never reversed and nothing is
+        # resent automatically (B1A per-recipient claims keep deliveries idempotent).
         try:
-            notify_event('VISIT_CANCELLED', item)
+            notify_result = notify_event('VISIT_CANCELLED', item)
+            if isinstance(notify_result, dict) and notify_result.get('success') is not True:
+                partial = str(notify_result.get('message') or '').startswith('Email sent to ')
+                note_failure("NOTIFICATION", "NOTIFICATION_PARTIAL" if partial else "NOTIFICATION_FAILED")
         except Exception as ex:
-            note_failure("NOTIFICATION", f"Cancellation notification failed: {ex}")
+            note_failure("NOTIFICATION", "NOTIFICATION_FAILED", ex)
     # DENY: D1 Option A restores the parent status only. No job cascade runs, so
     # assigned, unassigned and completed visits all keep their existing state.
 
@@ -448,6 +479,17 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     (COMPLETED jobs are preserved by common.cascade), and calendar cleanup deletes only
     event IDs still recorded on the records (removed after a successful delete; an
     already-deleted event is treated as success). Returns a user-facing calendar message.
+
+    B1B calendar preservation: the events of COMPLETED visits are never deleted and their
+    stored ids are kept, even when the same event id is also recorded on the parent booking
+    or another record. A visit is completed when its status is COMPLETED or it has
+    completed_at. Only a visit confirmed CANCELLED (re-read after the cascade) has its
+    event removed. A visit that is missing, unreadable, or whose status is anything else
+    (cascade failure, missing or unknown status) keeps its event and makes the parent's
+    own event ambiguous, so that is kept too and CALENDAR_CLEANUP_SKIPPED is reported. When
+    a completed visit exists, the parent's event is kept unless it is a confirmed cancelled
+    visit's own event. A child record of another tenant is never touched
+    (CALENDAR_TENANT_MISMATCH); the parent's own, tenant-validated event is still cleaned.
     """
     # 1. Job cascade (separately fallible).
     try:
@@ -459,44 +501,99 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             missing = result.get('missing_job_ids')
             failed = result.get('failed_count')
             if isinstance(missing, list) and missing:
-                note_failure("JOB_MISSING",
-                             "Referenced JOB record(s) not found and not created: "
-                             + ", ".join(str(m) for m in missing))
+                note_failure("JOB_MISSING", "JOB_MISSING",
+                             f"missing job ids: {', '.join(str(m) for m in missing)}")
+            foreign = result.get('tenant_mismatch_job_ids')
+            if isinstance(foreign, list) and foreign:
+                note_failure("JOB_CASCADE", "JOB_TENANT_MISMATCH",
+                             f"other-tenant job ids: {', '.join(str(m) for m in foreign)}")
+            ineligible = result.get('ineligible_job_ids')
+            if isinstance(ineligible, list) and ineligible:
+                note_failure("JOB_CASCADE", "JOB_NOT_CANCELLABLE",
+                             f"not cancellable job ids: {', '.join(str(m) for m in ineligible)}")
             if (isinstance(failed, int) and failed > 0) or (
                     result.get('success') is False and not isinstance(failed, int)):
-                note_failure("JOB_CASCADE", str(result.get('message') or 'Job cascade failed'))
+                note_failure("JOB_CASCADE", "JOB_CASCADE_FAILED", result.get('message'))
     except Exception as ex:
-        note_failure("JOB_CASCADE", f"Job cascade failed: {ex}")
+        note_failure("JOB_CASCADE", "JOB_CASCADE_FAILED", ex)
 
     # 2. Google Calendar Removal
     from common.google_calendar import delete_event_detailed
     calendar_msg = ""
 
-    # Collect event IDs from parent Request and all child Jobs
-    event_to_records = {} # unique_event_id -> list of record keys to update
     job_ids = item.get('job_ids') or []
     company_id = item.get('company_id')
-
     parent_event_id = item.get('google_event_id')
-    if parent_event_id:
-        event_to_records.setdefault(parent_event_id, []).append({
-            "PK": f"REQ#{request_id}",
-            "SK": f"CLIENT#{client_id}"
-        })
+
+    event_to_records = {}   # deletable event id -> records whose stored id is cleared after delete
+    protected_ids = set()   # event ids that must never be deleted (completed / unverifiable visits)
+    ambiguous = False       # a visit is missing, unverifiable or not confirmed CANCELLED
+    ambiguous_kept = False  # an event was actually kept because of that ambiguity
+    has_completed = False
 
     for jid in job_ids:
         job_item = get_item(f"JOB#{jid}", f"REQ#{request_id}")
-        if job_item and job_item.get('google_event_id'):
-            if not company_id or job_item.get('company_id') != company_id:
-                note_failure('GOOGLE_CALENDAR', 'INVALID_CALENDAR_TENANT_CONTEXT')
-                continue
-            jid_event_id = job_item['google_event_id']
+        if not isinstance(job_item, dict) or not job_item:
+            ambiguous = True
+            continue
+        jid_event_id = job_item.get('google_event_id')
+        if not company_id or not record_belongs_to_company(job_item, company_id):
+            # PTM0-S2D1: a child that is not verifiably the parent's tenant's is never
+            # touched (same ownership rule as the cascade: exact tag, or absent tag for
+            # the primary tenant); the parent's own validated event is still cleaned up.
+            if jid_event_id:
+                protected_ids.add(jid_event_id)
+                note_failure('GOOGLE_CALENDAR', 'CALENDAR_TENANT_MISMATCH')
+            continue
+        job_status = job_item.get('status')
+        is_completed = job_status == 'COMPLETED' or bool(job_item.get('completed_at'))
+        if is_completed:
+            has_completed = True
+            if jid_event_id:
+                protected_ids.add(jid_event_id)
+            continue
+        if job_status != 'CANCELLED':
+            # Not a confirmed cancelled visit (cascade failed, status missing/unknown):
+            # keep its event and the parent's, and report the skip.
+            ambiguous = True
+            if jid_event_id:
+                protected_ids.add(jid_event_id)
+                ambiguous_kept = True
+            continue
+        if jid_event_id:
             event_to_records.setdefault(jid_event_id, []).append({
                 "PK": f"JOB#{jid}",
                 "SK": f"REQ#{request_id}"
             })
 
-    # Deduplicate and count unique event IDs
+    if parent_event_id:
+        try:
+            completed_count = int(item.get('completed_count') or 0)
+        except (TypeError, ValueError):
+            completed_count = 1   # unverifiable -> treat as possibly completed
+        if ambiguous:
+            # The parent's event may belong to an unconfirmed visit: keep it.
+            protected_ids.add(parent_event_id)
+            ambiguous_kept = True
+        elif not job_ids and completed_count > 0:
+            # Parent-only booking with a completion: its event cannot be attributed.
+            protected_ids.add(parent_event_id)
+            note_failure('GOOGLE_CALENDAR', 'CALENDAR_CLEANUP_SKIPPED')
+        elif (has_completed or completed_count > 0) and parent_event_id not in event_to_records:
+            # A completed visit exists and the parent's event is not a confirmed
+            # cancelled visit's own event: it may represent completed history, keep it.
+            protected_ids.add(parent_event_id)
+        else:
+            event_to_records.setdefault(parent_event_id, []).append({
+                "PK": f"REQ#{request_id}",
+                "SK": f"CLIENT#{client_id}"
+            })
+    if ambiguous_kept:
+        note_failure('GOOGLE_CALENDAR', 'CALENDAR_CLEANUP_SKIPPED')
+
+    for preserved in protected_ids:
+        event_to_records.pop(preserved, None)
+
     unique_event_ids = list(event_to_records.keys())
     event_id_count = len(unique_event_ids)
 
@@ -507,7 +604,8 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             "company_id": company_id,
             "request_id": request_id,
             "job_count": len(job_ids),
-            "event_id_count": event_id_count
+            "event_id_count": event_id_count,
+            "preserved_event_count": len(protected_ids)
         }))
 
         deleted_count = 0
@@ -518,25 +616,17 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
                 gcal_success, already_gone, err_msg = delete_event_detailed(
                     event_id, request_id, company_id=company_id)
                 if gcal_success:
-                    if already_gone:
-                        print(json.dumps({
-                            "event": "CALENDAR_CLEANUP_ALREADY_GONE",
-                            "company_id": company_id,
-                            "request_id": request_id,
-                            "event_id": event_id,
-                            "deletion_status": "already_gone"
-                        }))
-                    else:
-                        print(json.dumps({
-                            "event": "CALENDAR_CLEANUP_DELETED",
-                            "company_id": company_id,
-                            "request_id": request_id,
-                            "event_id": event_id,
-                            "deletion_status": "deleted"
-                        }))
+                    print(json.dumps({
+                        "event": "CALENDAR_CLEANUP_ALREADY_GONE" if already_gone else "CALENDAR_CLEANUP_DELETED",
+                        "company_id": company_id,
+                        "request_id": request_id,
+                        "event_id": event_id,
+                        "deletion_status": "already_gone" if already_gone else "deleted"
+                    }))
+                    if not already_gone:
                         deleted_count += 1
 
-                    # Remove google_event_id from all associated records in DynamoDB
+                    # Remove google_event_id from the associated (non-protected) records
                     for rec in event_to_records[event_id]:
                         try:
                             table.update_item(
@@ -544,20 +634,21 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
                                 UpdateExpression="REMOVE google_event_id"
                             )
                         except Exception as db_err:
-                            print(f"WARNING: Failed to remove google_event_id from {rec['PK']}: {db_err}")
+                            print(f"WARNING: Failed to remove google_event_id from {rec['PK']}: "
+                                  f"{type(db_err).__name__}")
                 else:
-                    raise Exception(err_msg or "Unknown error")
+                    raise RuntimeError(err_msg or "Unknown error")
             except Exception as ex:
-                fail_msg = str(ex)
                 print(json.dumps({
                     "event": "CALENDAR_CLEANUP_WARNING",
                     "company_id": company_id,
                     "request_id": request_id,
                     "event_id": event_id,
                     "deletion_status": "failed",
-                    "error_type": fail_msg
+                    "error_type": type(ex).__name__,
+                    "error_detail": redact_for_log(ex, 160)
                 }))
-                note_failure("GOOGLE_CALENDAR", f"Event ID {event_id} cleanup failed: {fail_msg}")
+                note_failure("GOOGLE_CALENDAR", "CALENDAR_CLEANUP_FAILED")
 
         if deleted_count > 0:
             calendar_msg = f"Deleted {deleted_count} calendar event(s)."
@@ -568,8 +659,13 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             "company_id": company_id,
             "request_id": request_id,
             "job_count": len(job_ids),
-            "event_id_count": 0
+            "event_id_count": 0,
+            "preserved_event_count": len(protected_ids)
         }))
+    if protected_ids and calendar_msg:
+        calendar_msg += f" Kept {len(protected_ids)} calendar event(s) for completed or unverified visits."
+    elif protected_ids:
+        calendar_msg = f"Kept {len(protected_ids)} calendar event(s) for completed or unverified visits."
     return calendar_msg
 
 
@@ -620,9 +716,11 @@ def _reconcile_decision(request_id, client_id, decision, event, expected_cycle=N
         # are repeated; SNS / notifications are never re-sent.
         warnings = []
 
-        def note_failure(kind, message):
-            record_sync_failure(request_id, client_id, kind, message)
-            warnings.append({"type": kind, "error": message})
+        def note_failure(kind, code, exc=None):
+            entry = followup_failure(kind, code)
+            _log_failure(entry["code"], exc)
+            record_sync_failure(request_id, client_id, entry)
+            warnings.append(entry)
 
         if decision == 'APPROVE':
             _run_idempotent_approve_effects(current, request_id, client_id, note_failure)
@@ -660,14 +758,12 @@ def notify_worker(worker_id, item):
     print(f"SUCCESS: SNS Alert sent to {worker_id}, MessageId: {msg_id}")
     return msg_id
 
-def record_sync_failure(request_id, client_id, sync_type, error_msg):
-    """Records a synchronization failure in the audit log of the record."""
+def record_sync_failure(request_id, client_id, entry):
+    """Records a sanitized follow-up failure (type, code, fixed message) on the REQUEST.
+    B1B: raw exception text is never persisted."""
     try:
-        failure_log = {
-            "type": sync_type,
-            "error": error_msg,
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
+        failure_log = dict(entry)
+        failure_log["timestamp"] = datetime.now(timezone.utc).isoformat()
         
         # We append to the last audit_log entry or just generally to a failure field
         table.update_item(
@@ -679,4 +775,4 @@ def record_sync_failure(request_id, client_id, sync_type, error_msg):
             }
         )
     except Exception as e:
-        print(f"CRITICAL: Failed to record sync failure for {request_id}: {e}")
+        print(f"CRITICAL: Failed to record sync failure for {request_id}: {type(e).__name__}")

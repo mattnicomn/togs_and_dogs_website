@@ -21,6 +21,29 @@ def build_tenant_read_filter(company_id, *, allow_primary_legacy=False):
     if allow_primary_legacy and company_id == LEGACY_PRIMARY_COMPANY_ID:
         condition = condition | company.not_exists()
     return condition
+_ABSENT = object()
+
+
+def effective_record_company(record):
+    """In-memory twin of build_tenant_read_filter(..., allow_primary_legacy=True) for one
+    record: an exact non-empty string tag is the owner; an ABSENT tag means the primary
+    tenant; NULL, empty or malformed tags have no verifiable owner (None)."""
+    if not isinstance(record, dict):
+        return None
+    tag = record.get("company_id", _ABSENT)
+    if tag is _ABSENT:
+        return LEGACY_PRIMARY_COMPANY_ID
+    if isinstance(tag, str) and tag and tag.strip() == tag:
+        return tag
+    return None
+
+
+def record_belongs_to_company(record, company_id):
+    """True only when the record's verifiable owner equals ``company_id``."""
+    owner = effective_record_company(record)
+    return owner is not None and isinstance(company_id, str) and owner == company_id
+
+
 def read_confidential_page(read_page, read_kwargs, *, key_fields):
     """Read until exhaustion, a safe boundary, a full result page or the read cap.
     The supplied database filter must enforce the complete tenant/role/read

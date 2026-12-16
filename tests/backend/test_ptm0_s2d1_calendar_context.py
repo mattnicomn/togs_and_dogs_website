@@ -83,6 +83,10 @@ def test_review_delete_explicit_validated_owner(world, tenant, children):
 @pytest.mark.parametrize('children', [False, True])
 def test_cancellation_explicit_validated_owner(world, tenant, children):
     populate(world, tenant, children, status=status_for('cancellation'))
+    if children:
+        # B1B: the cascade is mocked here; calendar cleanup only removes the event of a
+        # visit confirmed CANCELLED, so the child carries the post-cascade state.
+        world[0]['JOB#j']['status'] = 'CANCELLED'
     body = {'request_id': 'r', 'client_id': 'c', 'decision': 'APPROVE',
             'company_id': 'hostile_body_tenant'}
     response = cancellation.handle_admin_decision(body, event(tenant, body))

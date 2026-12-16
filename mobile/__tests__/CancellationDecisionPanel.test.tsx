@@ -250,8 +250,10 @@ describe('S2 CancellationDecisionPanel: decisions', () => {
     );
     await confirm(v, 'Approve');
     expect(await v.findByText(/Some follow-up steps reported problems/)).toBeTruthy();
-    expect(v.getByText(/Google Calendar cleanup failed: Event ID e1 cleanup failed: 403/)).toBeTruthy();
-    expect(v.getByText(/Staff notification failed: SNS notification failed: x/)).toBeTruthy();
+    // B1B: allowlisted label + fixed safe message; stored `error` text is never shown.
+    expect(v.getByText(/Google Calendar cleanup: A calendar event could not be removed\./)).toBeTruthy();
+    expect(v.getByText(/Staff text alert: The staff text alert could not be sent\./)).toBeTruthy();
+    expect(v.queryByText(/Event ID e1|403|SNS notification failed/)).toBeNull();
     expect(v.queryByText(/old failure/)).toBeNull(); // only failures new since the decision
     expect(v.queryByText(/No calendar-cleanup or staff-notification failures/)).toBeNull();
   });
@@ -397,9 +399,24 @@ describe('S2 CancellationDecisionPanel: mutation errors, never retried', () => {
     mockDecide.mockRejectedValueOnce(new Error('Network request failed'));
     await confirm(v, 'Approve');
     expect(await v.findByText(/couldn't confirm your decision\. The booking now shows Cancelled/)).toBeTruthy();
-    expect(v.getByText(/Google Calendar cleanup failed: cleanup failed/)).toBeTruthy();
+    expect(v.getByText(/Google Calendar cleanup: A calendar event could not be removed\./)).toBeTruthy();
     expect(v.queryByLabelText('Approve Cancellation')).toBeNull();
     expect(mockDecide).toHaveBeenCalledTimes(1);
+  });
+
+  it('B1B: legacy raw exception text, ARNs and unknown types in sync_failures are never rendered', async () => {
+    const raw = 'User: arn:aws:sts::358604342897:assumed-role/x is not authorized on arn:aws:sns:us-east-1:358604342897:t';
+    const v = await mountReady();
+    queue(ok(pending()), ok(cancelled({ sync_failures: [
+      { type: 'SNS_NOTIFICATION', error: `SNS notification failed: ${raw}` },
+      { type: 'NOTIFICATION', code: 'NOTIFICATION_PARTIAL', error: raw },
+      { type: 'arn:aws:sns:us-east-1:358604342897:t', error: raw },
+    ] })));
+    await confirm(v, 'Approve');
+    expect(await v.findByText(/Staff text alert: The staff text alert could not be sent\./)).toBeTruthy();
+    expect(v.getByText(/Cancellation email: Some cancellation emails could not be sent\./)).toBeTruthy();
+    expect(v.getByText(/Follow-up step: A follow-up step did not complete\./)).toBeTruthy();
+    expect(v.queryByText(/arn:|358604342897|User:/)).toBeNull();
   });
 
   it('409 without a code: reloads and explains, without resubmitting', async () => {

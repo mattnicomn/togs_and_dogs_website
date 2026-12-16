@@ -147,6 +147,47 @@ Current reality (classification per step):
   `DENY` → `CANCELLATION_DENIED`.
 - On approve: de-duplicated Google Calendar event deletion across parent + child
   jobs, worker SNS alert, `notify_event('VISIT_CANCELLED')`.
+- **B1B (2026-12-15, source only, not deployed)** — CP6 defects corrected in
+  `cancellation_handler.py`:
+  - Staff SMS is off unless `STAFF_SMS_ENABLED=true` (owner decision for the pilot):
+    no SNS publish, no SMS warning, no message id; email is independent. No
+    Terraform/IAM/env change.
+  - Follow-up failures (responses, stored `sync_failures`, internal errors) carry only
+    an allowlisted `type` + `code` and a fixed safe message
+    (`common/followup_failures.py`); raw exception text, ARNs and account ids stay out
+    of responses and storage and are redacted in logs. Admin/staff booking APIs
+    sanitize legacy `sync_failures` on read (stored records unchanged); web
+    `AdminDashboard.jsx` and Android `CancellationDecisionPanel.tsx` render only
+    allowlisted labels and fixed messages.
+  - An unsuccessful or partial `notify_event` result adds `NOTIFICATION_FAILED` /
+    `NOTIFICATION_PARTIAL`; the cancellation stays committed and nothing is resent.
+  - The cancellation cascade (`common/cascade.py`, `require_existing` mode used only by
+    cancellation) changes a visit only when it verifiably belongs to the booking's tenant
+    (exact tag; an absent tag counts only for the primary tenant, matching
+    `tenant_read_scope`) and `JOB_TRANSITIONS` allows `CANCELLED` from its status
+    (`JOB_CREATED`, legacy `APPROVED`, `ASSIGNED`). Completed visits (status `COMPLETED` or
+    `completed_at` set), already-cancelled visits and visits with a missing, empty,
+    unknown, `ARCHIVED` or `DELETED` status are not written (`JOB_NOT_CANCELLABLE` /
+    `JOB_TENANT_MISMATCH` warnings). The write is conditioned on the observed status, no
+    `completed_at` and the same ownership tag.
+  - Calendar cleanup re-reads the visits after the cascade and removes only the events of
+    visits confirmed `CANCELLED`. A completed visit's event and id are kept, even when the
+    id is shared with the parent or another visit. A visit that failed to cancel, is
+    missing, or has a missing/unknown status keeps its event, the parent's own event is
+    kept too, and `CALENDAR_CLEANUP_SKIPPED` is reported. When a completed visit exists,
+    the parent's event is kept unless it is a cancelled visit's own event. A child that
+    is not verifiably the booking tenant's (same ownership rule) is never touched. A same-decision replay re-runs the cascade and
+    cleanup, so events withheld after a failure are removed once the visits cancel.
+  - `updated_at` is set on the request and decision writes; the approval audit records
+    the actual pre-cancellation status.
+  - Partial-cancellation presentation stays in B3: the client list already exposes
+    `completed_count` and `total_occurrences`, and admin reads expose child jobs, so no
+    new field or status is needed. Limitation for B3: the cancelled count is derived
+    (`total_occurrences − completed_count`) and is inexact when a referenced visit
+    record is missing (`JOB_MISSING`) or `total_occurrences` is absent on legacy
+    records.
+  - Remaining gap: failed or withheld email recipients are reported as a warning but
+    there is no operator resend.
 - **Soft cancel preserves business history.** Hard delete (`PURGE`) is a separate,
   typed-confirmation admin action — not the normal cancellation path.
 - `cascade.py` maps `CANCELLATION_DENIED → ASSIGNED` (stays assigned) and preserves
@@ -1220,7 +1261,9 @@ Contract after B1A (`common/notifications/service.py`, `postmark_client.py`,
 - Recovery gap (not addressed in B1A): `cancellation_handler.py` ignores the
   `notify_event` result (only exceptions become warnings) and its replay/reconcile path
   does not resend notifications, so a withheld or failed recipient is visible only in the
-  ledger; there is no operator retry. Surfacing a sanitized warning belongs to B1B.
+  ledger; there is no operator retry. B1B now surfaces a sanitized
+  `NOTIFICATION_FAILED`/`NOTIFICATION_PARTIAL` warning; an operator resend is still
+  not available.
 
 Validation: `tests/backend/test_b1a_notification_recipient_isolation.py` (moto table
 with the deployed key schema plus a proxy that applies DynamoDB's key-attribute

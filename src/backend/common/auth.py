@@ -88,7 +88,15 @@ def is_client(event):
 def sanitize_booking_for_role(record, role):
     if not isinstance(record, dict):
         return record
-        
+
+    # B1B: follow-up failure entries are served only as allowlisted codes with fixed
+    # safe messages for every role, so legacy entries holding raw exception text
+    # (written before B1B) are never returned verbatim. The stored record is unchanged.
+    if 'sync_failures' in record:
+        from common.followup_failures import sanitize_sync_failures
+        record = dict(record)
+        record['sync_failures'] = sanitize_sync_failures(record.get('sync_failures'))
+
     if role in ['owner', 'admin']:
         return record
         

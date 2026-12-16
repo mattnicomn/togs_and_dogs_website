@@ -55,6 +55,7 @@ def test_18p_parent_only(mock_get_item, mock_log, mock_cascade, mock_role, mock_
         "job-1": {
             "company_id": "tog_and_dogs",
             "PK": "JOB#job-1",
+            "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
             "SK": "REQ#req-parent-only"
             # google_event_id is missing
         }
@@ -104,6 +105,7 @@ def test_18p_child_only(mock_get_item, mock_log, mock_cascade, mock_role, mock_n
         "job-1": {
             "company_id": "tog_and_dogs",
             "PK": "JOB#job-1",
+            "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
             "SK": "REQ#req-child-only",
             "google_event_id": "child-event-id"
         }
@@ -151,6 +153,7 @@ def test_18p_duplicate_event_ids(mock_get_item, mock_log, mock_cascade, mock_rol
         "job-1": {
             "company_id": "tog_and_dogs",
             "PK": "JOB#job-1",
+            "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
             "SK": "REQ#req-dup",
             "google_event_id": "shared-event-id"
         }
@@ -205,6 +208,7 @@ def test_18p_different_event_ids(mock_get_item, mock_log, mock_cascade, mock_rol
         "job-1": {
             "company_id": "tog_and_dogs",
             "PK": "JOB#job-1",
+            "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
             "SK": "REQ#req-diff",
             "google_event_id": "child-event-id"
         }
@@ -348,6 +352,7 @@ def test_18p_no_event_ids(mock_get_item, mock_log, mock_cascade, mock_role, mock
         "job-1": {
             "company_id": "tog_and_dogs",
             "PK": "JOB#job-1",
+            "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
             "SK": "REQ#req-none"
         }
     }
@@ -387,6 +392,7 @@ def test_18p_cancellation_transitions_and_cascade(mock_get_item, mock_log, mock_
         "job-1": {
             "company_id": "tog_and_dogs",
             "PK": "JOB#job-1",
+            "status": "CANCELLED",  # B1B: mocked cascade; the post-cascade state is CANCELLED
             "SK": "REQ#req-cascade",
             "status": "ASSIGNED"
         }

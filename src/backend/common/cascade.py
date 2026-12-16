@@ -16,6 +16,8 @@ to the exact prior workflow state instead of always defaulting to APPROVED/PENDI
 
 from datetime import datetime, timezone
 from common.db import table
+from common.status import JOB_TRANSITIONS
+from common.tenant_read_scope import effective_record_company, record_belongs_to_company
 
 
 # Maps REQ statuses to their JOB equivalents.
@@ -34,6 +36,62 @@ REQ_TO_JOB_STATUS_MAP = {
 }
 
 
+def _guarded_cancellation_write(job_id, job_record, request_item, request_id, job_status, owner,
+                                now, updated_by, remove_worker):
+    """B1B (require_existing mode, used only by cancellation): change one existing JOB only
+    when it verifiably belongs to the parent's tenant and the documented JOB lifecycle allows
+    the transition. Returns 'written', 'unchanged', 'tenant_mismatch' or 'ineligible';
+    raises on a write failure (including a failed condition).
+
+    * Ownership: the JOB's verifiable owner (exact tag, or absent tag = primary tenant) must
+      equal the parent's; NULL/empty/malformed tags and other tenants are never mutated.
+    * Completed history (status COMPLETED or completed_at populated) is never written.
+    * A JOB already in the target status is left unchanged (no redundant write).
+    * Otherwise the observed status must be a string whose JOB_TRANSITIONS entry allows the
+      target status; missing, empty, unknown and ineligible statuses are left unchanged.
+    * The write is conditioned on the record still existing with the observed status, no
+      completed_at, and the same ownership tag, so a concurrent change is never overwritten.
+    """
+    if not record_belongs_to_company(job_record, owner):
+        print(f"WARNING: [Cascade] JOB#{job_id} is not owned by the booking's tenant; not written")
+        return 'tenant_mismatch'
+    observed = job_record.get('status')
+    if observed == 'COMPLETED' or job_record.get('completed_at'):
+        print(f"INFO: [Cascade] Preserving completed JOB#{job_id}")
+        return 'unchanged'
+    if observed == job_status:
+        return 'unchanged'
+    if not isinstance(observed, str) or job_status not in JOB_TRANSITIONS.get(observed, []):
+        print(f"WARNING: [Cascade] JOB#{job_id} status is not eligible for {job_status}; not written")
+        return 'ineligible'
+
+    names = {"#stat": "status", "#cat": "completed_at", "#cid": "company_id"}
+    values = {":s": job_status, ":obs": observed, ":now": now, ":ub": updated_by,
+              ":nul": "NULL", ":blank": ""}
+    condition = ("attribute_exists(PK) AND #stat = :obs AND "
+                 "(attribute_not_exists(#cat) OR attribute_type(#cat, :nul) OR #cat = :blank)")
+    if 'company_id' in job_record:
+        condition += " AND #cid = :cid"
+        values[":cid"] = job_record['company_id']
+    else:
+        condition += " AND attribute_not_exists(#cid)"
+    update_expr = "SET #stat = :s, updated_at = :now, updated_by = :ub"
+    if 'is_test_booking' in request_item:
+        update_expr += ", is_test_booking = :itb"
+        values[":itb"] = request_item['is_test_booking']
+    if remove_worker:
+        update_expr += " REMOVE worker_id, worker_name"
+    table.update_item(
+        Key={'PK': f"JOB#{job_id}", 'SK': f"REQ#{request_id}"},
+        UpdateExpression=update_expr,
+        ConditionExpression=condition,
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values,
+    )
+    print(f"INFO: [Cascade] JOB#{job_id} updated (status={job_status})")
+    return 'written'
+
+
 def cascade_status_to_job(request_item, new_req_status, updated_by='system', remove_worker=False,
                           require_existing=False):
     """
@@ -47,7 +105,10 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
         require_existing: BE-CANCEL-1A opt-in guard. When True, a referenced JOB that does
             not exist is never written (UpdateItem would otherwise create a stub JOB), every
             write is conditioned on the JOB still existing, and a JOB that became COMPLETED
-            after it was read is not overwritten. Missing JOB ids are reported in
+            after it was read is not overwritten. B1B: in this mode every JOB goes through
+            ``_guarded_cancellation_write`` (tenant ownership, completed history, documented
+            JOB_TRANSITIONS eligibility, conditional write); other-tenant and ineligible JOB
+            ids are reported in ``tenant_mismatch_job_ids`` / ``ineligible_job_ids``. Missing JOB ids are reported in
             ``missing_job_ids``. Default False keeps the legacy behaviour for other callers.
 
     Returns:
@@ -71,6 +132,10 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
     success_count = 0
     fail_count = 0
     missing_job_ids = []
+    tenant_mismatch_job_ids = []
+    ineligible_job_ids = []
+    # B1B: the tenant that owns the parent booking (absent tag = primary tenant).
+    owner = effective_record_company(request_item) if require_existing else None
 
     for job_id in job_ids:
         try:
@@ -81,6 +146,16 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
                 # Never create a stub JOB for a dangling job_ids reference.
                 print(f"WARNING: [Cascade] JOB#{job_id} referenced by REQ#{request_id} does not exist; not written")
                 missing_job_ids.append(job_id)
+                continue
+            if require_existing:
+                outcome = _guarded_cancellation_write(job_id, job_record, request_item, request_id,
+                                                      job_status, owner, now, updated_by, remove_worker)
+                if outcome == 'tenant_mismatch':
+                    tenant_mismatch_job_ids.append(job_id)
+                elif outcome == 'ineligible':
+                    ineligible_job_ids.append(job_id)
+                else:
+                    success_count += 1
                 continue
             current_job_status = job_record.get('status', 'JOB_CREATED') if job_record else 'JOB_CREATED'
 
@@ -108,22 +183,11 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
             if remove_worker and current_job_status != 'COMPLETED':
                 update_expr += " REMOVE worker_id, worker_name"
 
-            guard = {}
-            if require_existing:
-                # The JOB must still exist (no stub creation if it was deleted after the
-                # read) and, when we are changing status, must not have become COMPLETED.
-                condition = "attribute_exists(PK)"
-                if current_job_status != 'COMPLETED':
-                    condition += " AND (attribute_not_exists(#stat) OR #stat <> :completed)"
-                    expr_attr_vals[":completed"] = 'COMPLETED'
-                guard = {"ConditionExpression": condition}
-
             table.update_item(
                 Key={'PK': f"JOB#{job_id}", 'SK': f"REQ#{request_id}"},
                 UpdateExpression=update_expr,
                 **(dict(ExpressionAttributeNames=expr_attr_names) if expr_attr_names else {}),
                 ExpressionAttributeValues=expr_attr_vals,
-                **guard
             )
 
             print(f"INFO: [Cascade] JOB#{job_id} updated (status={current_job_status if current_job_status == 'COMPLETED' else job_status})")
@@ -135,10 +199,15 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
             fail_count += 1
             
     if require_existing:
-        result = {"success": fail_count == 0 and not missing_job_ids,
+        result = {"success": (fail_count == 0 and not missing_job_ids
+                              and not tenant_mismatch_job_ids and not ineligible_job_ids),
                   "message": (f"Cascade: {success_count} succeeded, {fail_count} failed, "
-                              f"{len(missing_job_ids)} missing (not created)."),
+                              f"{len(missing_job_ids)} missing (not created), "
+                              f"{len(tenant_mismatch_job_ids)} other-tenant, "
+                              f"{len(ineligible_job_ids)} not eligible (left unchanged)."),
                   "missing_job_ids": missing_job_ids,
+                  "tenant_mismatch_job_ids": tenant_mismatch_job_ids,
+                  "ineligible_job_ids": ineligible_job_ids,
                   "failed_count": fail_count}
         return result
     if fail_count > 0:
