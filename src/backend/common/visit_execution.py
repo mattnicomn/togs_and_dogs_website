@@ -21,11 +21,11 @@ boundaries never fall inside the 01:00-03:00 transition hours.
 import re
 from datetime import date, datetime, time, timedelta, timezone
 
-from common.generated_service_types import SERVICE_TYPES
+from common.service_contract import SERVICE_METADATA, WINDOW_METADATA
 
 BUSINESS_TIMEZONE = "America/New_York"
-_SERVICES = SERVICE_TYPES["services"]
-_WINDOWS = SERVICE_TYPES["windows"]
+_SERVICES = SERVICE_METADATA
+_WINDOWS = WINDOW_METADATA
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
