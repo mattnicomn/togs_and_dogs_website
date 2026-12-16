@@ -9,6 +9,8 @@ export const FOLLOWUP_FAILURE_MESSAGES = Object.freeze({
   AUDIT_LOG_FAILED: 'The audit record for this decision could not be written.',
   JOB_MISSING: 'One or more visit records for this booking were not found.',
   JOB_CASCADE_FAILED: 'One or more visits could not be updated.',
+  JOB_NOT_CANCELLABLE: 'One or more visits were left unchanged because their status could not be verified as cancellable.',
+  JOB_TENANT_MISMATCH: 'One or more visit records were left unchanged because they belong to a different business.',
   CALENDAR_CLEANUP_FAILED: 'A calendar event could not be removed.',
   CALENDAR_TENANT_MISMATCH: 'A calendar event was not removed because its visit belongs to a different business.',
   CALENDAR_CLEANUP_SKIPPED: 'Calendar cleanup was skipped for this booking because its visit records could not be verified.',

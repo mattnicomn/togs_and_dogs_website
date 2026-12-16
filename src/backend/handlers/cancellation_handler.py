@@ -12,6 +12,7 @@ from common.google_calendar import delete_event
 from common.audit import log_action
 from common.notifications.service import notify_event
 from common.followup_failures import followup_failure, redact_for_log
+from common.tenant_read_scope import record_belongs_to_company
 
 # SNS client
 sns = boto3.client('sns')
@@ -502,6 +503,14 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             if isinstance(missing, list) and missing:
                 note_failure("JOB_MISSING", "JOB_MISSING",
                              f"missing job ids: {', '.join(str(m) for m in missing)}")
+            foreign = result.get('tenant_mismatch_job_ids')
+            if isinstance(foreign, list) and foreign:
+                note_failure("JOB_CASCADE", "JOB_TENANT_MISMATCH",
+                             f"other-tenant job ids: {', '.join(str(m) for m in foreign)}")
+            ineligible = result.get('ineligible_job_ids')
+            if isinstance(ineligible, list) and ineligible:
+                note_failure("JOB_CASCADE", "JOB_NOT_CANCELLABLE",
+                             f"not cancellable job ids: {', '.join(str(m) for m in ineligible)}")
             if (isinstance(failed, int) and failed > 0) or (
                     result.get('success') is False and not isinstance(failed, int)):
                 note_failure("JOB_CASCADE", "JOB_CASCADE_FAILED", result.get('message'))
@@ -528,9 +537,10 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
             ambiguous = True
             continue
         jid_event_id = job_item.get('google_event_id')
-        if not company_id or job_item.get('company_id') != company_id:
-            # PTM0-S2D1: a foreign/untagged child's event is never touched; the
-            # parent's own event (validated tenant) is still cleaned up.
+        if not company_id or not record_belongs_to_company(job_item, company_id):
+            # PTM0-S2D1: a child that is not verifiably the parent's tenant's is never
+            # touched (same ownership rule as the cascade: exact tag, or absent tag for
+            # the primary tenant); the parent's own validated event is still cleaned up.
             if jid_event_id:
                 protected_ids.add(jid_event_id)
                 note_failure('GOOGLE_CALENDAR', 'CALENDAR_TENANT_MISMATCH')

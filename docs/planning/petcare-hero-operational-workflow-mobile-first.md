@@ -161,17 +161,22 @@ Current reality (classification per step):
     allowlisted labels and fixed messages.
   - An unsuccessful or partial `notify_event` result adds `NOTIFICATION_FAILED` /
     `NOTIFICATION_PARTIAL`; the cancellation stays committed and nothing is resent.
-  - A visit is completed when its status is `COMPLETED` or `completed_at` is set. The
-    cancellation cascade (`common/cascade.py`, `require_existing` mode used only by
-    cancellation) never overwrites such a visit, and its conditional write also refuses a
-    visit whose `completed_at` was set after the read.
+  - The cancellation cascade (`common/cascade.py`, `require_existing` mode used only by
+    cancellation) changes a visit only when it verifiably belongs to the booking's tenant
+    (exact tag; an absent tag counts only for the primary tenant, matching
+    `tenant_read_scope`) and `JOB_TRANSITIONS` allows `CANCELLED` from its status
+    (`JOB_CREATED`, legacy `APPROVED`, `ASSIGNED`). Completed visits (status `COMPLETED` or
+    `completed_at` set), already-cancelled visits and visits with a missing, empty,
+    unknown, `ARCHIVED` or `DELETED` status are not written (`JOB_NOT_CANCELLABLE` /
+    `JOB_TENANT_MISMATCH` warnings). The write is conditioned on the observed status, no
+    `completed_at` and the same ownership tag.
   - Calendar cleanup re-reads the visits after the cascade and removes only the events of
     visits confirmed `CANCELLED`. A completed visit's event and id are kept, even when the
     id is shared with the parent or another visit. A visit that failed to cancel, is
     missing, or has a missing/unknown status keeps its event, the parent's own event is
     kept too, and `CALENDAR_CLEANUP_SKIPPED` is reported. When a completed visit exists,
-    the parent's event is kept unless it is a cancelled visit's own event. Another
-    tenant's child is never touched. A same-decision replay re-runs the cascade and
+    the parent's event is kept unless it is a cancelled visit's own event. A child that
+    is not verifiably the booking tenant's (same ownership rule) is never touched. A same-decision replay re-runs the cascade and
     cleanup, so events withheld after a failure are removed once the visits cancel.
   - `updated_at` is set on the request and decision writes; the approval audit records
     the actual pre-cancellation status.
