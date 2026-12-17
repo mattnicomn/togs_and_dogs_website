@@ -21,7 +21,7 @@ import { ConfirmationModal } from '../components/ConfirmationModal';
 import { StaffPickerSheet } from '../components/StaffPickerSheet';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { projectOccurrences, resolveActionJobId } from '../utils/occurrences';
-import { visitActionState } from '../utils/visitExecution';
+import { visitActionState, visitProgress } from '../utils/visitExecution';
 import { approvalConfirmation, bookingNextStep, bookingPetLabel, canOfferApproval, canReviewBooking } from '../utils/bookingWorkflow';
 import { AdminQuoteEditor, mergeQuoteRefresh } from '../components/AdminQuoteEditor';
 import { CancellationDecisionPanel } from '../components/CancellationDecisionPanel';
@@ -469,6 +469,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   // A legacy single-visit request without a loaded occurrence has no schedule block;
   // fall back to the request status (no execution block = the server decides).
   const visitState = visitActionState(occurrence ? { ...occurrence, status: childStatus } : { status: request.status });
+  const visitProgressState = visitProgress(occurrence ? { ...occurrence, status: childStatus } : null);
   const canComplete = visitState.canComplete;
   // Backend RBAC is authoritative: Approve/Decline/Assign are owner/admin-only
   // sensitive transitions. Use an explicit owner/admin allowlist rather than
@@ -541,7 +542,17 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
                 <Text style={styles.selectedDateBannerValue}>🗓️ {selectedDate}</Text>
               </View>
             )}
-            {isStarted && <Text style={styles.datesSubText}>Started {new Date(occurrence.started_at).toLocaleString()}</Text>}
+            {/* B2: a started visit shows as In Progress (display only; no stored status). The
+                start time is the server's business-local label, never the device timezone. */}
+            {isStarted && visitProgressState.inProgress && (
+              <Text style={styles.datesSubText} accessibilityRole="text">In Progress</Text>
+            )}
+            {isStarted && (
+              <Text style={styles.datesSubText}>
+                Started {occurrence?.execution?.started_label || new Date(occurrence.started_at).toLocaleString()}
+                {visitProgressState.lateStart ? ' · Late start' : ''}
+              </Text>
+            )}
             <View style={styles.rowBetween}>
               <Text style={styles.petTitle}>🐾 {bookingPetLabel(request)}</Text>
               <StatusBadge status={request.status} />

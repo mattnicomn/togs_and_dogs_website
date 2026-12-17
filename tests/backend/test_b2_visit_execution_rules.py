@@ -42,13 +42,17 @@ def job(job_id="j1", status="ASSIGNED", **kw):
     ("2026-12-15T15:30:00Z", True, None, vx.START_ON_TIME),              # 10:30 window start
     ("2026-12-15T20:29:59Z", True, None, vx.START_ON_TIME),              # 15:29:59
     ("2026-12-15T20:30:00Z", True, None, vx.START_LATE),                 # 15:30 window end
-    ("2026-12-16T14:00:00Z", True, None, vx.START_LATE),                 # next day
+    ("2026-12-16T04:59:59Z", True, None, vx.START_LATE),                 # 23:59:59 same business date
+    ("2026-12-16T05:00:00Z", False, vx.VISIT_START_DATE_PASSED, None),   # next business date
+    ("2026-12-16T14:00:00Z", False, vx.VISIT_START_DATE_PASSED, None),   # next day (no rollover)
 ])
 def test_window_boundaries_and_late_start(now, allowed, code, timing):
     ok, c, msg, t, sched = vx.evaluate_start(job(), at(now))
     assert (ok, c, t) == (allowed, code, timing)
-    if not ok:
+    if c == vx.VISIT_NOT_YET_STARTABLE:
         assert "can be started from Tue, Dec 15 at 10:30 AM" in msg
+    if c == vx.VISIT_START_DATE_PASSED:
+        assert "Contact the office" in msg
 
 
 @pytest.mark.parametrize("day, window, expected_start", [
@@ -75,7 +79,48 @@ def test_fixed_overnight_crosses_midnight_in_business_time():
     assert (sched["kind"], sched["start"], sched["end"]) == ("fixed", at("2026-12-21T02:00:00Z"), at("2026-12-21T12:00:00Z"))
     assert vx.evaluate_start(j, at("2026-12-21T01:59:00Z"))[1] == vx.VISIT_NOT_YET_STARTABLE
     assert vx.evaluate_start(j, at("2026-12-21T03:00:00Z"))[3] == vx.START_ON_TIME
-    assert vx.evaluate_start(j, at("2026-12-21T12:00:00Z"))[3] == vx.START_LATE
+    # After midnight but inside the configured window (to 07:00 next day): still startable.
+    assert vx.evaluate_start(j, at("2026-12-21T11:59:59Z"))[3] == vx.START_ON_TIME
+    # Owner decision: the configured window end on the following day is the start deadline.
+    assert vx.evaluate_start(j, at("2026-12-21T12:00:00Z"))[1] == vx.VISIT_START_DATE_PASSED
+    assert vx.start_deadline(sched) == at("2026-12-21T12:00:00Z")
+
+
+def test_overnight_deadline_follows_the_configured_end_time_not_a_hardcoded_07_00():
+    j = job(service_type="OVERNIGHT", occurrence_window=None, occurrence_schedule_mode="fixed",
+            canonical_schedule_mode="fixed", canonical_fixed_start_time="20:00",
+            canonical_fixed_end_time="08:30", canonical_crosses_midnight=True, occurrence_date="2026-12-20")
+    sched = vx.visit_schedule(j)
+    assert vx.start_deadline(sched) == at("2026-12-21T13:30:00Z")      # 08:30 EST next day
+    assert vx.evaluate_start(j, at("2026-12-21T13:00:00Z"))[3] == vx.START_ON_TIME
+    assert vx.evaluate_start(j, at("2026-12-21T13:30:00Z"))[1] == vx.VISIT_START_DATE_PASSED
+    # Without per-visit times the service configuration (shared/constants) supplies them.
+    cfg = job(service_type="OVERNIGHT", occurrence_window=None, occurrence_schedule_mode="fixed",
+              occurrence_date="2026-12-20")
+    meta = vx._SERVICES["OVERNIGHT"]
+    assert vx.visit_schedule(cfg)["end"] == vx.local_to_utc(
+        vx.date(2026, 12, 21), vx._parse_hhmm(meta["fixedEndTime"]))
+
+
+def test_late_start_deadline_respects_dst_end_of_day():
+    # 2026-11-01: EDT -> EST overnight; business midnight ending Nov 1 is 05:00Z.
+    j = job(occurrence_date="2026-11-01", occurrence_window="EVENING")
+    sched = vx.visit_schedule(j)
+    assert vx.start_deadline(sched) == at("2026-11-02T05:00:00Z")
+    assert vx.evaluate_start(j, at("2026-11-02T04:59:00Z"))[3] == vx.START_LATE
+    assert vx.evaluate_start(j, at("2026-11-02T05:00:00Z"))[1] == vx.VISIT_START_DATE_PASSED
+
+
+@pytest.mark.parametrize("parent, code", [
+    ("CANCELLATION_REQUESTED", vx.VISIT_CANCELLATION_PENDING),
+    ("CANCELLED", vx.VISIT_CANCELLED),
+])
+def test_parent_cancellation_state_blocks_new_starts(parent, code):
+    ok, c, msg, t, s = vx.evaluate_start(job(), at("2026-12-15T16:00:00Z"), parent_status=parent)
+    assert (ok, c) == (False, code)
+    # An already-started visit can still be completed while the cancellation is pending.
+    assert vx.evaluate_complete(job(started_at="2026-12-15T16:00:00+00:00"))[0] is True
+    assert vx.evaluate_start(job(), at("2026-12-15T16:00:00Z"), parent_status="ASSIGNED")[0] is True
 
 
 @pytest.mark.parametrize("extra", [{"occurrence_window": None, "service_type": "WALK_30MIN"},
@@ -127,6 +172,19 @@ def test_describe_for_read_api():
     assert d["can_start"] is True and d["late"] is False and d["can_complete"] is False
     d2 = vx.describe(job(), at("2026-12-14T16:00:00Z"))
     assert d2["can_start"] is False and d2["start_blocked_reason"] == vx.VISIT_NOT_YET_STARTABLE
+    assert d["start_deadline_at"] == "2026-12-16T05:00:00Z"
+    assert d["in_progress"] is False and d["late_start"] is False and d["started_label"] is None
+    assert d["cancellation_pending"] is False
+    d3 = vx.describe(job(), at("2026-12-15T16:00:00Z"), parent_status="CANCELLATION_REQUESTED")
+    assert d3["can_start"] is False and d3["cancellation_pending"] is True
+    assert d3["start_blocked_reason"] == vx.VISIT_CANCELLATION_PENDING
+    d4 = vx.describe(job(started_at="2026-12-15T16:00:00+00:00", start_timing="LATE"),
+                     at("2026-12-15T16:30:00Z"), parent_status="CANCELLATION_REQUESTED")
+    assert d4["in_progress"] is True and d4["late_start"] is True and d4["can_complete"] is True
+    assert d4["started_label"] == "Tue, Dec 15 at 11:00 AM"
+    d5 = vx.describe(job(status="COMPLETED", started_at="2026-12-15T16:00:00+00:00",
+                         completed_at="2026-12-15T16:30:00+00:00"), at("2026-12-15T17:00:00Z"))
+    assert d5["in_progress"] is False
 
 
 # --- integration: real admin handler on moto ----------------------------------------------------
@@ -331,6 +389,55 @@ def test_read_api_exposes_execution_state(env):
     assert jobs["d16"]["execution"]["start_available_at"] == "2026-12-16T15:30:00Z"
 
 
+def test_start_is_refused_while_cancellation_is_pending_and_nothing_written(env):
+    env.seed(job(), parent_status="CANCELLATION_REQUESTED")
+    before = env.get("j1")
+    r = start()
+    assert r["statusCode"] == 409 and body(r)["code"] == vx.VISIT_CANCELLATION_PENDING
+    assert env.get("j1") == before
+    r = start(role="owner", email="o@example.com")
+    assert r["statusCode"] == 409 and body(r)["code"] == vx.VISIT_CANCELLATION_PENDING
+    assert env.get("j1") == before
+
+
+def test_started_visit_can_be_completed_while_cancellation_is_pending(env):
+    env.seed(job(started_at="2026-12-15T16:00:00+00:00"), parent_status="CANCELLATION_REQUESTED")
+    r = complete(notes="Done before the decision")
+    assert r["statusCode"] == 200 and body(r)["status"] == "COMPLETED"
+    assert env.get("j1")["visit_notes"] == "Done before the decision"
+    assert start()["statusCode"] == 409
+
+
+def test_start_after_the_scheduled_date_is_refused_and_nothing_written(env):
+    env.seed(job())
+    env.clock["now"] = at("2026-12-16T15:00:00Z")    # next business date
+    before = env.get("j1")
+    r = start()
+    assert r["statusCode"] == 409 and body(r)["code"] == vx.VISIT_START_DATE_PASSED
+    assert env.get("j1") == before
+
+
+def test_start_reads_the_parent_strongly_and_enforces_its_tenant(env):
+    env.seed(job())
+    p = env.parent()
+    p["company_id"] = "test_tenant_alpha"
+    env.table.put_item(Item=p)
+    r = start()
+    assert r["statusCode"] == 403
+    assert "started_at" not in env.get("j1")
+
+
+def test_read_api_reports_cancellation_pending_and_in_progress(env):
+    env.seed(job("d15", started_at="2026-12-15T16:00:00+00:00", start_timing="ON_TIME"),
+             job("d16", occurrence_date="2026-12-16"), parent_status="CANCELLATION_REQUESTED")
+    ev = _event(f"/admin/requests/{REQ}", None, role="admin", email="a@example.com", method="GET")
+    ev["pathParameters"] = {"requestId": REQ}; ev["queryStringParameters"] = {"clientId": CLIENT}
+    jobs = {j["job_id"]: j for j in body(admin_handler(ev, None))["job_completion_summary"]["jobs"]}
+    assert jobs["d15"]["execution"]["in_progress"] is True and jobs["d15"]["execution"]["can_complete"] is True
+    assert jobs["d16"]["execution"]["cancellation_pending"] is True
+    assert jobs["d16"]["execution"]["can_start"] is False
+
+
 def test_web_and_mobile_ui_fixture_matches_backend_rules():
     """The shared UI fixture (used by the web and mobile helper tests) must agree with the backend."""
     import pathlib
@@ -340,8 +447,12 @@ def test_web_and_mobile_ui_fixture_matches_backend_rules():
         src = case["backend_job"]
         if src is None:
             continue
-        d = vx.describe(src, at(case["now"]))
+        d = vx.describe(src, at(case["now"]), parent_status=case.get("parent_status"))
         assert case["job"]["execution"]["start_available_at"] == d["start_available_at"], case["name"]
         assert case["job"]["execution"]["window_end_at"] == d["window_end_at"], case["name"]
+        assert case["job"]["execution"]["start_deadline_at"] == d["start_deadline_at"], case["name"]
+        assert bool(case["job"]["execution"].get("cancellation_pending")) == d["cancellation_pending"], case["name"]
+        if "started_at" in src:
+            assert case["job"].get("started_at") == src["started_at"], case["name"]
         assert case["expected"]["canStart"] == (d["can_start"]), case["name"]
         assert case["expected"]["canComplete"] == d["can_complete"], case["name"]

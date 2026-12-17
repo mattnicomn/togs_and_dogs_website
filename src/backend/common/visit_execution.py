@@ -9,7 +9,11 @@ Authoritative server time and the business timezone decide whether a visit may s
     visit date (shared/constants/service-types.json);
   - anything else (legacy services, ANYTIME / AFTERNOON, no window): the whole visit date.
 * Start is refused before the schedule start, allowed during it, and allowed after it ends
-  with ``start_timing = LATE`` and a warning.
+  with ``start_timing = LATE`` and a warning, but only through the scheduled business-local
+  date (or a cross-midnight window's configured end); later it is refused
+  (``VISIT_START_DATE_PASSED``). No automatic rollover and no bypass.
+* A pending cancellation request on the parent booking blocks new starts
+  (``VISIT_CANCELLATION_PENDING``); an already-started visit can still be completed.
 * Only ASSIGNED, not-yet-started, not-completed, not-cancelled visits can start; completion
   requires a recorded start. No minimum duration and no override are applied.
 
@@ -36,6 +40,8 @@ VISIT_NOT_ASSIGNED = "VISIT_NOT_ASSIGNED"
 VISIT_SCHEDULE_UNKNOWN = "VISIT_SCHEDULE_UNKNOWN"
 VISIT_NOT_YET_STARTABLE = "VISIT_NOT_YET_STARTABLE"
 VISIT_NOT_STARTED = "VISIT_NOT_STARTED"
+VISIT_CANCELLATION_PENDING = "VISIT_CANCELLATION_PENDING"
+VISIT_START_DATE_PASSED = "VISIT_START_DATE_PASSED"
 
 START_ON_TIME = "ON_TIME"
 START_LATE = "LATE"
@@ -142,15 +148,37 @@ def _now(now):
     return now if now is not None else utc_now()
 
 
-def evaluate_start(job, now=None, zone=_zone):
-    """Return (allowed, code, message, timing, schedule)."""
+def start_deadline(sched, zone=_zone):
+    """Last instant (exclusive) at which a visit may still be started.
+
+    Owner decision (2026-12-17): late starts are allowed through the scheduled
+    business-local date, never on a later date. A service whose configured window
+    crosses midnight (fixed OVERNIGHT) may start until its configured window end on the
+    following day; the end time comes from the visit or the service configuration, so it
+    is never hardcoded here.
+    """
+    day_end = local_to_utc(date.fromisoformat(sched["date"]) + timedelta(days=1), time(0, 0), zone)
+    return max(sched["end"], day_end)
+
+
+def evaluate_start(job, now=None, zone=_zone, parent_status=None):
+    """Return (allowed, code, message, timing, schedule).
+
+    ``parent_status`` is the parent booking's status when the caller has read it. A
+    pending cancellation request blocks new starts (owner decision 2026-12-17); an
+    already-started visit is not affected (see evaluate_complete).
+    """
     status = job.get("status") or "JOB_CREATED"
     if status == "COMPLETED" or job.get("completed_at"):
         return False, VISIT_ALREADY_COMPLETED, "This visit is already completed.", None, None
-    if status == "CANCELLED":
+    if status == "CANCELLED" or parent_status == "CANCELLED":
         return False, VISIT_CANCELLED, "This visit was cancelled and cannot be started.", None, None
     if status != "ASSIGNED":
         return False, VISIT_NOT_ASSIGNED, "This visit must be assigned before it can be started.", None, None
+    if parent_status == "CANCELLATION_REQUESTED":
+        return (False, VISIT_CANCELLATION_PENDING,
+                "A cancellation request is pending for this booking, so new visits cannot be started.",
+                None, None)
     sched = visit_schedule(job, zone)
     if sched is None:
         return (False, VISIT_SCHEDULE_UNKNOWN,
@@ -160,6 +188,10 @@ def evaluate_start(job, now=None, zone=_zone):
     if now < sched["start"]:
         return (False, VISIT_NOT_YET_STARTABLE,
                 f"This visit can be started from {_label(sched['start'], zone)}.", None, sched)
+    if now >= start_deadline(sched, zone):
+        return (False, VISIT_START_DATE_PASSED,
+                "This visit's scheduled date has passed, so it can no longer be started. "
+                "Contact the office to correct it.", None, sched)
     return True, None, None, (START_LATE if now >= sched["end"] else START_ON_TIME), sched
 
 
@@ -180,20 +212,40 @@ def evaluate_complete(job):
     return True, None, None
 
 
-def describe(job, now=None, zone=_zone):
+def _parse_instant(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def describe(job, now=None, zone=_zone, parent_status=None):
     """Client-facing execution state for read APIs (display only; actions are re-checked)."""
     now = _now(now)
     status = job.get("status") or "JOB_CREATED"
     sched = visit_schedule(job, zone)
+    deadline = start_deadline(sched, zone) if sched else None
     out = {"timezone": BUSINESS_TIMEZONE, "schedule_kind": sched["kind"] if sched else None,
            "start_available_at": _iso(sched["start"]) if sched else None,
            "window_end_at": _iso(sched["end"]) if sched else None,
+           "start_deadline_at": _iso(deadline) if deadline else None,
            "start_available_label": _label(sched["start"], zone) if sched else None,
-           "window_end_label": _label(sched["end"], zone) if sched else None}
-    allowed, code, _msg, timing, _s = evaluate_start(job, now, zone)
+           "window_end_label": _label(sched["end"], zone) if sched else None,
+           "start_deadline_label": _label(deadline, zone) if deadline else None}
+    allowed, code, _msg, timing, _s = evaluate_start(job, now, zone, parent_status=parent_status)
     started = bool(job.get("started_at"))
+    completed = status == "COMPLETED" or bool(job.get("completed_at"))
     out["can_start"] = bool(allowed) and not started
     out["start_blocked_reason"] = None if (allowed or started) else code
     out["late"] = timing == START_LATE and not started
     out["can_complete"] = evaluate_complete(job)[0] and status != "COMPLETED"
+    out["cancellation_pending"] = parent_status == "CANCELLATION_REQUESTED"
+    # Display only (no persisted status): a started, not completed, not cancelled visit.
+    out["in_progress"] = started and not completed and status != "CANCELLED"
+    out["late_start"] = job.get("start_timing") == START_LATE
+    started_dt = _parse_instant(job.get("started_at"))
+    out["started_label"] = _label(started_dt, zone) if started_dt else None
     return out

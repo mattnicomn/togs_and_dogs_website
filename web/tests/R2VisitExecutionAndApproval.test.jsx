@@ -34,7 +34,7 @@ describe('R2 VisitExecutionPanel', () => {
     render(<VisitExecutionPanel request={request} userRole="staff" />);
     fireEvent.click(await screen.findByRole('button', { name: /Start Visit 1/ }));
     await waitFor(() => expect(startJob).toHaveBeenCalledWith('job-1', 'req-1'));
-    expect(await screen.findByText(/In progress/)).toBeInTheDocument();
+    expect(await screen.findByText(/In Progress/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Start Visit 1/ })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Visit notes (optional)'), { target: { value: ' Fed and walked ' } });
     fireEvent.click(screen.getByRole('button', { name: /Complete Visit 1/ }));

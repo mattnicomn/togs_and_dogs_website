@@ -399,7 +399,7 @@ def _build_job_occurrence_summary(request_item, event, role, user_email):
             'visit_notes': job_record.get('visit_notes'),
             'start_timing': job_record.get('start_timing'),
             # B2: server-computed schedule/eligibility (display only; actions re-check).
-            'execution': visit_execution.describe(job_record),
+            'execution': visit_execution.describe(job_record, parent_status=request_item.get('status')),
         })
 
     jobs_summary.sort(key=_job_occurrence_sort_key)
@@ -3478,9 +3478,34 @@ def handler(event, context):
                 }, event)
 
             current_status = job.get('status') or 'JOB_CREATED'
+
+            # B2 (owner decision 2026-12-17): a pending cancellation request on the parent
+            # booking blocks new starts. Read the parent strongly and tenant-check it. Known
+            # limit: this read and the JOB write below are not one transaction (an atomic
+            # parent ConditionCheck needs dynamodb:ConditionCheckItem, which the Lambda role
+            # does not grant); the cancellation APPROVE guard refuses while a visit is in
+            # progress, so a start that races a new request is never cancelled mid-visit.
+            def _parent_status():
+                client_id = job.get('client_id')
+                if not client_id:
+                    return None
+                parent_item = table.get_item(
+                    Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"},
+                    ConsistentRead=True).get('Item')
+                if not parent_item:
+                    return None
+                _vto(parent_item, event)
+                return parent_item.get('status')
+
+            try:
+                parent_status = _parent_status()
+            except PermissionError:
+                return error(403, "Forbidden", event)
+
             # B2: authoritative server time + business timezone decide eligibility.
             now_dt = visit_execution.utc_now()
-            allowed, code, message, start_timing, schedule = visit_execution.evaluate_start(job, now_dt)
+            allowed, code, message, start_timing, schedule = visit_execution.evaluate_start(
+                job, now_dt, parent_status=parent_status)
             if not allowed:
                 return _visit_conflict(code, message)
 
@@ -3548,7 +3573,8 @@ def handler(event, context):
                         "idempotent_replay": True,
                     }, event)
 
-                _ok, _code, _msg, _t, _s = visit_execution.evaluate_start(latest, visit_execution.utc_now())
+                _ok, _code, _msg, _t, _s = visit_execution.evaluate_start(
+                    latest, visit_execution.utc_now(), parent_status=parent_status)
                 return _visit_conflict(_code or visit_execution.VISIT_NOT_ASSIGNED,
                                        _msg or "This visit changed. Refresh and try again.")
 

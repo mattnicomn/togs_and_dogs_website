@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getAdminRequest, startJob, completeJob } from '../api/client';
-import { visitActionState } from '../utils/visitExecution';
+import { visitActionState, visitProgress } from '../utils/visitExecution';
 
 /**
  * R2: Start / Complete for each exact visit of a scheduled booking (web).
@@ -125,7 +125,10 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
                   <div>
                     <strong>{label}</strong>
                     <div className="micro-text">
-                      {done ? 'Completed' : started ? 'In progress' : 'Not started'}
+                      {done ? 'Completed' : started ? 'In Progress' : 'Not started'}
+                      {visitProgress(job).lateStart && (
+                        <span className="visit-late-start" data-testid={`visit-late-${job.job_id}`}> · Late start</span>
+                      )}
                       {job.worker_name ? ` · ${job.worker_name}` : ''}
                     </div>
                     {!done && state.message && (

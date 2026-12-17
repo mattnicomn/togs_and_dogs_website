@@ -76,6 +76,33 @@ CODE_STATE_CHANGED = 'CANCELLATION_STATE_CHANGED'
 CODE_NOT_PENDING = 'CANCELLATION_NOT_PENDING'
 CODE_LEGACY_PRIOR_STATUS_UNKNOWN = 'LEGACY_PRIOR_STATUS_UNKNOWN'
 CODE_CYCLE_MISMATCH = 'CANCELLATION_CYCLE_MISMATCH'
+CODE_VISIT_IN_PROGRESS = 'CANCELLATION_VISIT_IN_PROGRESS'
+
+
+def _visits_in_progress(item, request_id):
+    """B2: job ids of this booking's own visits that are started but not completed or cancelled.
+
+    Reads each linked JOB with the same read path the APPROVE cascade and calendar cleanup
+    use. Only a JOB verifiably owned by the booking's tenant counts (the cascade never
+    touches other tenants' records either); missing or unreadable records do not block
+    the decision.
+    """
+    from common.tenant_read_scope import effective_record_company
+    owner = effective_record_company(item)
+    job_ids = item.get('job_ids') or ([item.get('job_id')] if item.get('job_id') else [])
+    found = []
+    for jid in job_ids:
+        if not isinstance(jid, str) or not jid:
+            continue
+        job_item = get_item(f"JOB#{jid}", f"REQ#{request_id}")
+        if not isinstance(job_item, dict) or not job_item:
+            continue
+        if not owner or not record_belongs_to_company(job_item, owner):
+            continue
+        if (job_item.get('started_at') and not job_item.get('completed_at')
+                and job_item.get('status') not in ('COMPLETED', 'CANCELLED')):
+            found.append(jid)
+    return found
 
 
 def _conflict(code, message, event, **extra):
@@ -313,6 +340,16 @@ def handle_admin_decision(body, event):
     bound_cycle = observed_cycle if isinstance(observed_cycle, str) and observed_cycle else None
 
     if decision == 'APPROVE':
+        # B2 (owner decision 2026-12-17): an already-started visit may still be completed
+        # while a cancellation is pending, so APPROVE is refused while any of this
+        # booking's own visits is in progress. Otherwise the cascade would cancel it
+        # mid-visit and delete its calendar event. DENY is unaffected.
+        in_progress = _visits_in_progress(item, request_id)
+        if in_progress:
+            return _conflict(
+                CODE_VISIT_IN_PROGRESS,
+                "A visit for this booking is in progress. Complete it before approving the cancellation.",
+                event, current_status=CANCELLATION_REQUESTED)
         new_status = "CANCELLED"
         prior_status = None
     else:
