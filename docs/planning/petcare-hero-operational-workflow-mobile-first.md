@@ -1440,6 +1440,16 @@ Supersedes the read-path and "missing visit" wording of finding 2 above.
   transaction's parent `ConditionCheck`), and any start that committed before the request is seen by
   the strongly consistent read. Remaining races are listed in the PR #106 report; the default-mode
   cascade paths stay P1 (§20.6).
+- **One linked-visit contract (final integrity review):** `common/visit_links.py` resolves a
+  booking's visits as `job_ids` (stored order, duplicates removed) plus a distinct legacy `job_id`,
+  the same set the job handler's idempotency guard uses. The APPROVE guard, the cancellation cascade
+  (`require_existing`) and calendar cleanup all use it; previously the cascade and calendar cleanup
+  ignored a `job_id` that was not in `job_ids`, so such a visit stayed open and a completed legacy
+  single visit could lose its calendar event. Unverifiable links make the cascade write nothing and
+  calendar cleanup keep every event. Default-mode cascade callers are unchanged.
+- **Booking tenant pinned:** both decision writes are conditioned on the observed `company_id`
+  (still the same value, or still absent for a legacy primary-tenant booking), so a concurrent
+  retag applies nothing and no ownership is assigned to an untagged record.
 
 ### Android parity corrections (CP4/CP5 evidence)
 - Verified on Android: owner cancellation denial (CP5), cancellation-pending visibility,

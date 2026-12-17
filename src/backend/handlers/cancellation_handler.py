@@ -80,33 +80,18 @@ CODE_VISIT_IN_PROGRESS = 'CANCELLATION_VISIT_IN_PROGRESS'
 CODE_VISIT_STATE_UNKNOWN = 'CANCELLATION_VISIT_STATE_UNKNOWN'
 UNKNOWN_VISIT = object()
 
-# A linked visit id is a server-generated UUID; legacy and test ids are short tokens. Anything
-# else (non-string, empty, whitespace, a key delimiter, oversized) is an unverifiable link.
-_VISIT_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$')
 _ABSENT = object()
 
 
 def _linked_visit_ids(item):
-    """B2: every visit id linked to the booking, or None when the link data is malformed.
+    """B2: the booking's linked visits per ``common.visit_links`` (None when malformed).
 
-    The ids are the ones the APPROVE cascade acts on (``job_ids``, else the singular legacy
-    ``job_id``), plus a singular ``job_id`` that is not in ``job_ids``. A booking with neither
-    attribute (or an empty ``job_ids`` list and no ``job_id``) is a genuine parent-only legacy
-    booking and has no linked visits.
+    The APPROVE guard, the cascade (``require_existing``) and calendar cleanup all use this
+    one contract, so a visit can never pass the guard and then be skipped by the cascade or
+    calendar cleanup (or the reverse).
     """
-    raw_ids = item.get('job_ids', _ABSENT)
-    raw_single = item.get('job_id', _ABSENT)
-    ids = []
-    if raw_ids is not _ABSENT and raw_ids is not None:
-        if not isinstance(raw_ids, (list, tuple, set, frozenset)):
-            return None
-        ids = list(raw_ids)
-    if raw_single is not _ABSENT and raw_single is not None and raw_single not in ids:
-        ids.append(raw_single)
-    for jid in ids:
-        if not isinstance(jid, str) or not _VISIT_ID_RE.match(jid):
-            return None
-    return ids
+    from common.visit_links import resolve_linked_visit_ids
+    return resolve_linked_visit_ids(item)
 
 
 def _visits_in_progress(item, request_id):
@@ -478,6 +463,20 @@ def handle_admin_decision(body, event):
         update_expr += " REMOVE #dcyc"
     audit_entry["cancellation_request_id"] = bound_cycle
 
+    # B2: pin the booking's observed tenant tag. An exact tag must still be the same value; an
+    # absent tag (legacy primary-tenant booking) must still be absent, so no ownership is ever
+    # assigned to, or inferred for, a record that changed after it was validated.
+    names["#cid"] = "company_id"
+    observed_owner = item.get('company_id', _ABSENT)
+    if observed_owner is _ABSENT:
+        condition += " AND attribute_not_exists(#cid)"
+    elif observed_owner is None:
+        condition += " AND attribute_type(#cid, :cid_null_type)"
+        values[":cid_null_type"] = "NULL"
+    else:
+        condition += " AND #cid = :cid"
+        values[":cid"] = observed_owner
+
     if decision == 'APPROVE':
         # B2: pin the visit links the in-progress guard checked. If job_ids / job_id changed
         # after the guard's read, the decision is not applied (reconciled as a 409).
@@ -627,13 +626,16 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     from common.google_calendar import delete_event_detailed
     calendar_msg = ""
 
-    job_ids = item.get('job_ids') or []
+    # B2: the same linked-visit contract as the guard and the cascade. Unverifiable links
+    # (possible only on a replay, which does not re-run the guard) make every event ambiguous.
+    resolved_ids = _linked_visit_ids(item)
+    job_ids = resolved_ids if resolved_ids is not None else []
     company_id = item.get('company_id')
     parent_event_id = item.get('google_event_id')
 
     event_to_records = {}   # deletable event id -> records whose stored id is cleared after delete
     protected_ids = set()   # event ids that must never be deleted (completed / unverifiable visits)
-    ambiguous = False       # a visit is missing, unverifiable or not confirmed CANCELLED
+    ambiguous = resolved_ids is None   # a visit is missing, unverifiable or not confirmed CANCELLED
     ambiguous_kept = False  # an event was actually kept because of that ambiguity
     has_completed = False
 

@@ -114,10 +114,22 @@ def cascade_status_to_job(request_item, new_req_status, updated_by='system', rem
     Returns:
         dict: {"success": bool, "message": str} (+ "missing_job_ids" when require_existing)
     """
-    job_ids = request_item.get('job_ids') or []
-    if not job_ids and request_item.get('job_id'):
-        job_ids = [request_item.get('job_id')]
-        
+    if require_existing:
+        # B2: the cancellation path uses the shared linked-visit contract (job_ids plus a
+        # distinct legacy job_id, de-duplicated), the same set its guard and calendar cleanup
+        # use. Unverifiable links write nothing.
+        from common.visit_links import resolve_linked_visit_ids
+        job_ids = resolve_linked_visit_ids(request_item)
+        if job_ids is None:
+            print("WARNING: [Cascade] linked visit ids are unverifiable; nothing written")
+            return {"success": False, "message": "Cascade: linked visit ids are unverifiable; nothing written.",
+                    "missing_job_ids": [], "tenant_mismatch_job_ids": [], "ineligible_job_ids": [],
+                    "malformed_links": True}   # no failed_count: the caller reports JOB_CASCADE_FAILED
+    else:
+        job_ids = request_item.get('job_ids') or []
+        if not job_ids and request_item.get('job_id'):
+            job_ids = [request_item.get('job_id')]
+
     request_id = request_item.get('request_id')
 
     if not job_ids or not request_id:
