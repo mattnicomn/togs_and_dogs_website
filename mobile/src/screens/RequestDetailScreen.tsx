@@ -24,6 +24,17 @@ import { projectOccurrences, resolveActionJobId } from '../utils/occurrences';
 import { approvalConfirmation, bookingNextStep, bookingPetLabel, canOfferApproval, canReviewBooking } from '../utils/bookingWorkflow';
 import { AdminQuoteEditor, mergeQuoteRefresh } from '../components/AdminQuoteEditor';
 import { CancellationDecisionPanel } from '../components/CancellationDecisionPanel';
+import { useAppForeground } from '../hooks/useAppForeground';
+import { safeNavigateBack } from '../navigation/navigationSafety';
+
+type DetailActiveModal =
+  | null
+  | 'approve'
+  | 'decline'
+  | 'verifyMg'
+  | 'complete'
+  | 'staffPicker'
+  | 'assignConfirm';
 
 export const RequestDetailScreen = ({ route, navigation }: any) => {
   const { logout, role } = useAuth();
@@ -35,13 +46,8 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const [occurrence, setOccurrence] = useState<any>(initialOccurrence);
   const { staff, isLoading: isStaffLoading, error: staffError, refresh: refreshStaff } = useStaff(role === 'staff');
 
-  const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [showCompleteConfirmModal, setShowCompleteConfirmModal] = useState(false);
-  const [showDeclineConfirmModal, setShowDeclineConfirmModal] = useState(false);
+  const [activeModal, setActiveModal] = useState<DetailActiveModal>(null);
   const [declineReason, setDeclineReason] = useState('');
-  const [showVerifyMgConfirmModal, setShowVerifyMgConfirmModal] = useState(false);
-  const [showStaffPicker, setShowStaffPicker] = useState(false);
-  const [showAssignConfirmModal, setShowAssignConfirmModal] = useState(false);
   const [selectedStaff, setSelectedStaff] = useState<{ emailOrDisplayName: string; displayName: string } | null>(null);
   const [isMutating, setIsMutating] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
@@ -52,14 +58,19 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const [visitsLoaded, setVisitsLoaded] = useState(false);
   const refreshLockRef = useRef(false);
   const visitMutationLockRef = useRef(false);
+  const mutationLockRef = useRef(false);
   const mountedRef = useRef(true);
   const requestSequenceRef = useRef(0);
+  const pendingAssignConfirmAfterPickerRef = useRef(false);
+  const pendingAfterCompleteDismissRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       requestSequenceRef.current += 1;
+      pendingAssignConfirmAfterPickerRef.current = false;
+      pendingAfterCompleteDismissRef.current = null;
     };
   }, []);
 
@@ -134,7 +145,8 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
 
   // Refresh is read-only; never retry a mutation or guess a child identity.
   const refreshBooking = async () => {
-    if (refreshLockRef.current || visitMutationLockRef.current || isMutating) return;
+    if (!request?.request_id || !request?.client_id) return;
+    if (refreshLockRef.current || visitMutationLockRef.current || mutationLockRef.current || isMutating) return;
     refreshLockRef.current = true;
     setIsRefreshing(true);
     setRefreshError(null);
@@ -152,6 +164,11 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       setVisitsLoaded(true);
     } catch (error: any) {
       if (mountedRef.current && sequence === requestSequenceRef.current) {
+        const msg = (error?.message || '').toLowerCase();
+        if (error?.status === 401 || msg.includes('unauthorized') || msg.includes('expired')) {
+          await logout();
+          return;
+        }
         setVisitsLoaded(false);
         setOccurrence({ job_id: '', request_id: request.request_id, actionBlocked: true, legacy: true });
         setRefreshError(error.message || 'Could not refresh booking. Retry when connected.');
@@ -161,6 +178,15 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       if (mountedRef.current && sequence === requestSequenceRef.current) setIsRefreshing(false);
     }
   };
+
+  // Safe foreground recovery after lock/unlock or app switch: never repeat a
+  // mutation; only trigger a sequence-guarded read-only refresh if visits were loaded.
+  useAppForeground(() => {
+    if (!mountedRef.current || visitMutationLockRef.current || mutationLockRef.current || isMutating) return;
+    if (visitsLoaded) {
+      void refreshBooking();
+    }
+  });
 
   // S2: adopt an authoritative REQUEST read supplied by the cancellation panel. Same
   // fail-closed rules as refreshBooking: identity must match exactly, and an exact
@@ -178,18 +204,22 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   };
 
   const handleApprove = async () => {
+    if (mutationLockRef.current) return;
+    mutationLockRef.current = true;
     setMutationError(null);
     setIsMutating(true);
     try {
       await reviewRequest(request.request_id, request.client_id, 'APPROVED');
-      setShowConfirmModal(false);
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       const updated = {
         ...request,
         status: 'APPROVED',
       };
       setRequest(updated);
     } catch (error: any) {
-      setShowConfirmModal(false);
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         await logout();
@@ -198,21 +228,27 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         setMutationError(msg || 'An error occurred during approval.');
       }
     } finally {
-      setIsMutating(false);
+      mutationLockRef.current = false;
+      if (mountedRef.current) setIsMutating(false);
     }
   };
 
   const handleDecline = async () => {
+    if (mutationLockRef.current) return;
+    mutationLockRef.current = true;
     setMutationError(null);
     setIsMutating(true);
     try {
       // Reuses the existing /admin/review transition; DECLINED is a backend
       // owner/admin-only sensitive transition. Reason is optional context.
       await reviewRequest(request.request_id, request.client_id, 'DECLINED', declineReason.trim());
-      setShowDeclineConfirmModal(false);
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       setDeclineReason('');
       setRequest({ ...request, status: 'DECLINED' });
     } catch (error: any) {
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         await logout();
@@ -221,11 +257,14 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         setMutationError(msg || 'An error occurred while declining the request.');
       }
     } finally {
-      setIsMutating(false);
+      mutationLockRef.current = false;
+      if (mountedRef.current) setIsMutating(false);
     }
   };
 
   const handleVerifyMeetGreet = async () => {
+    if (mutationLockRef.current) return;
+    mutationLockRef.current = true;
     setMutationError(null);
     setIsMutating(true);
     try {
@@ -234,12 +273,15 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       // request_id is supplied, transitions the request to MG_COMPLETED. No new
       // status, no backend change, no notification/calendar side effect.
       await reviewRequest(request.request_id, request.client_id, 'VERIFY_MEET_GREET');
-      setShowVerifyMgConfirmModal(false);
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       // The response does not echo the new request status; reflect the backend's
       // MG_COMPLETED transition locally so the action hides and state updates.
       setRequest({ ...request, status: 'MG_COMPLETED' });
       setRequiresMeetGreetVerification(false);
     } catch (error: any) {
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         await logout();
@@ -248,7 +290,8 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         setMutationError(msg || 'An error occurred while verifying the Meet & Greet.');
       }
     } finally {
-      setIsMutating(false);
+      mutationLockRef.current = false;
+      if (mountedRef.current) setIsMutating(false);
     }
   };
 
@@ -259,17 +302,31 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       return;
     }
     setMutationError(null);
-    setShowStaffPicker(true);
+    setActiveModal('staffPicker');
   };
 
   const handleSelectStaff = (emailOrDisplayName: string, displayName: string) => {
     setSelectedStaff({ emailOrDisplayName, displayName });
-    setShowStaffPicker(false);
-    setShowAssignConfirmModal(true);
+    if (Platform.OS === 'ios') {
+      // Wait deterministically for iOS modal onDismiss before opening the
+      // confirmation modal so two native UIModalPresentationControllers never overlap.
+      pendingAssignConfirmAfterPickerRef.current = true;
+      setActiveModal(null);
+    } else {
+      setActiveModal('assignConfirm');
+    }
+  };
+
+  const handleStaffPickerDismiss = () => {
+    if (mountedRef.current && pendingAssignConfirmAfterPickerRef.current) {
+      pendingAssignConfirmAfterPickerRef.current = false;
+      setActiveModal('assignConfirm');
+    }
   };
 
   const handleConfirmAssignment = async () => {
-    if (!selectedStaff) return;
+    if (!selectedStaff || mutationLockRef.current) return;
+    mutationLockRef.current = true;
     setMutationError(null);
     setIsMutating(true);
     try {
@@ -283,7 +340,8 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       }
 
       await assignWorker(reqId, reqId, clientId, workerId, workerName);
-      setShowAssignConfirmModal(false);
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       const updated = {
         ...request,
         status: 'ASSIGNED',
@@ -294,6 +352,8 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       };
       setRequest(updated);
     } catch (error: any) {
+      if (!mountedRef.current) return;
+      setActiveModal(null);
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         await logout();
@@ -301,8 +361,19 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         setMutationError(msg || 'An error occurred during staff assignment.');
       }
     } finally {
-      setIsMutating(false);
-      setSelectedStaff(null);
+      mutationLockRef.current = false;
+      if (mountedRef.current) {
+        setIsMutating(false);
+        setSelectedStaff(null);
+      }
+    }
+  };
+
+  const handleConfirmModalDismiss = () => {
+    const nextAction = pendingAfterCompleteDismissRef.current;
+    pendingAfterCompleteDismissRef.current = null;
+    if (mountedRef.current && nextAction) {
+      nextAction();
     }
   };
 
@@ -310,7 +381,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     const resolution = resolveActionJobId(request, occurrence, jobId);
     if (visitMutationLockRef.current || refreshLockRef.current) return;
     if (!resolution.jobId) {
-      setShowCompleteConfirmModal(false);
+      setActiveModal(null);
       setMutationError(resolution.error);
       return;
     }
@@ -320,32 +391,41 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     setIsMutating(true);
     try {
       const exactJobId = resolution.jobId;
-        const submittedNoteKey = visitNoteKey(exactJobId);
-        await completeJob(exactJobId, request.request_id, (visitNoteDrafts[submittedNoteKey] || '').trim());
-        if (!mountedRef.current || sequence !== requestSequenceRef.current) return;
-        setShowCompleteConfirmModal(false);
-        setVisitNoteDrafts(previous => { const next = { ...previous }; delete next[submittedNoteKey]; return next; });
-        const completedJobs = request.completed_job_ids ? [...request.completed_job_ids] : [];
-        if (!completedJobs.includes(exactJobId)) {
-          completedJobs.push(exactJobId);
-        }
-        const updated = {
-          ...request,
-          completed_job_ids: completedJobs,
-        };
-        const allJobIds = request.job_ids || [request.job_id];
-        const allDone = allJobIds.every((id: string) => completedJobs.includes(id));
-        if (allDone) {
-          updated.status = 'COMPLETED';
-        }
-        setRequest(updated);
+      const submittedNoteKey = visitNoteKey(exactJobId);
+      await completeJob(exactJobId, request.request_id, (visitNoteDrafts[submittedNoteKey] || '').trim());
+      if (!mountedRef.current || sequence !== requestSequenceRef.current) return;
+      setVisitNoteDrafts(previous => { const next = { ...previous }; delete next[submittedNoteKey]; return next; });
+      const completedJobs = request.completed_job_ids ? [...request.completed_job_ids] : [];
+      if (!completedJobs.includes(exactJobId)) {
+        completedJobs.push(exactJobId);
+      }
+      const updated = {
+        ...request,
+        completed_job_ids: completedJobs,
+      };
+      const allJobIds = request.job_ids || [request.job_id];
+      const allDone = allJobIds.every((id: string) => completedJobs.includes(id));
+      if (allDone) {
+        updated.status = 'COMPLETED';
+      }
+      setRequest(updated);
+      setOccurrence({ ...(occurrence || {}), status: 'COMPLETED', completed_at: new Date().toISOString() });
+      const finishAfterDismiss = () => {
         Alert.alert('Success', 'Visit marked as completed ✓');
-        setOccurrence({ ...(occurrence || {}), status: 'COMPLETED', completed_at: new Date().toISOString() });
-      navigation.goBack();
+        safeNavigateBack(navigation, role);
+      };
+      if (Platform.OS === 'ios') {
+        pendingAfterCompleteDismissRef.current = finishAfterDismiss;
+        setActiveModal(null);
+      } else {
+        setActiveModal(null);
+        finishAfterDismiss();
+      }
     } catch (error: any) {
       if (!mountedRef.current || sequence !== requestSequenceRef.current) return;
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
+        setActiveModal(null);
         await logout();
       } else {
         setMutationError(msg || 'Failed to update visit status');
@@ -359,7 +439,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
 
   if (!request) {
     return (
-      <SafeAreaView style={styles.centerContainer}>
+      <SafeAreaView style={styles.centerContainer} edges={['bottom', 'left', 'right']}>
         <Text style={styles.errorText}>No booking details provided.</Text>
       </SafeAreaView>
     );
@@ -480,8 +560,55 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const visits = visitsLoaded ? projectOccurrences(request) : [];
   const showFooter = (canManage && (canApprove || isPending || isMeetGreetPending || isApproved || isAssigned)) || (canExecuteVisits && isAssigned);
 
+  const confirmModalProps = (() => {
+    switch (activeModal) {
+      case 'approve':
+        return {
+          visible: true,
+          title: 'Approve Pet Booking?',
+          message: approvalConfirmation(request),
+          onConfirm: handleApprove,
+        };
+      case 'decline':
+        return {
+          visible: true,
+          title: 'Decline Pet Booking?',
+          message: `Submit a decline for ${bookingPetLabel(request)}? If accepted by the server, the request becomes DECLINED.${declineReason.trim() ? `\n\nReason: ${declineReason.trim()}` : ''}\n\nThe business record is retained in history. Are you sure you want to decline?`,
+          onConfirm: handleDecline,
+        };
+      case 'verifyMg':
+        return {
+          visible: true,
+          title: 'Verify Meet & Greet?',
+          message: `Record a completed Meet & Greet for ${bookingPetLabel(request)}? Confirm it has actually taken place. If accepted by the server, the request advances to Meet & Greet Completed; approval remains a separate action.`,
+          onConfirm: handleVerifyMeetGreet,
+        };
+      case 'complete':
+        return {
+          visible: true,
+          title: 'Mark Visit Completed?',
+          message: getCompleteModalMessage(),
+          onConfirm: handleMarkCompleted,
+        };
+      case 'assignConfirm':
+        return {
+          visible: true,
+          title: request.worker_id ? 'Change Staff Assignment?' : 'Assign Staff Member?',
+          message: `Submit assignment of ${selectedStaff?.displayName || 'the selected staff member'} for ${bookingPetLabel(request)}? If accepted by the server, calendar updates and staff notifications may follow.`,
+          onConfirm: handleConfirmAssignment,
+        };
+      default:
+        return {
+          visible: false,
+          title: '',
+          message: '',
+          onConfirm: () => {},
+        };
+    }
+  })();
+
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['bottom', 'left', 'right']}>
       <ContentContainer>
         <ScrollView 
           showsVerticalScrollIndicator={false} 
@@ -846,7 +973,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             {canApprove && (
               <TouchableOpacity
                 style={styles.approveBtn}
-                onPress={() => setShowConfirmModal(true)}
+                onPress={() => setActiveModal('approve')}
                 disabled={isMutating || isRefreshing}
                 activeOpacity={0.8}
               >
@@ -857,7 +984,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             {isPending && canManage && (
               <TouchableOpacity
                 style={styles.declineBtn}
-                onPress={() => setShowDeclineConfirmModal(true)}
+                onPress={() => setActiveModal('decline')}
                 disabled={isMutating || isRefreshing}
                 activeOpacity={0.8}
                 accessibilityRole="button"
@@ -871,7 +998,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             {isMeetGreetPending && canManage && (
               <TouchableOpacity
                 style={styles.verifyMgBtn}
-                onPress={() => setShowVerifyMgConfirmModal(true)}
+                onPress={() => setActiveModal('verifyMg')}
                 disabled={isMutating || isRefreshing}
                 activeOpacity={0.8}
                 accessibilityRole="button"
@@ -913,7 +1040,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             {isAssigned && canExecuteVisits && hasExactJob && canComplete && (
               <TouchableOpacity
                 style={styles.completeBtn}
-                onPress={() => setShowCompleteConfirmModal(true)}
+                onPress={() => setActiveModal('complete')}
                 disabled={isMutating || isRefreshing}
                 activeOpacity={0.8}
               >
@@ -924,61 +1051,35 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         )}
       </ContentContainer>
 
-      {/* Modals */}
+      {/* Modals — single mutually exclusive confirmation modal + staff picker */}
       <ConfirmationModal
-        visible={showConfirmModal}
-        title="Approve Pet Booking?"
-        message={approvalConfirmation(request)}
-        onConfirm={handleApprove}
-        onCancel={() => setShowConfirmModal(false)}
-        isLoading={isMutating}
-      />
-
-      <ConfirmationModal
-        visible={showDeclineConfirmModal}
-        title="Decline Pet Booking?"
-        message={`Submit a decline for ${bookingPetLabel(request)}? If accepted by the server, the request becomes DECLINED.${declineReason.trim() ? `\n\nReason: ${declineReason.trim()}` : ''}\n\nThe business record is retained in history. Are you sure you want to decline?`}
-        onConfirm={handleDecline}
-        onCancel={() => setShowDeclineConfirmModal(false)}
-        isLoading={isMutating}
-      />
-
-      <ConfirmationModal
-        visible={showVerifyMgConfirmModal}
-        title="Verify Meet & Greet?"
-        message={`Record a completed Meet & Greet for ${bookingPetLabel(request)}? Confirm it has actually taken place. If accepted by the server, the request advances to Meet & Greet Completed; approval remains a separate action.`}
-        onConfirm={handleVerifyMeetGreet}
-        onCancel={() => setShowVerifyMgConfirmModal(false)}
-        isLoading={isMutating}
-      />
-
-      <ConfirmationModal
-        visible={showCompleteConfirmModal}
-        title="Mark Visit Completed?"
-        message={getCompleteModalMessage()}
-        onConfirm={handleMarkCompleted}
-        onCancel={() => setShowCompleteConfirmModal(false)}
+        visible={confirmModalProps.visible}
+        title={confirmModalProps.title}
+        message={confirmModalProps.message}
+        onConfirm={confirmModalProps.onConfirm}
+        onCancel={() => {
+          if (!mutationLockRef.current && !visitMutationLockRef.current) {
+            setActiveModal(null);
+            if (activeModal === 'assignConfirm') setSelectedStaff(null);
+          }
+        }}
+        onDismiss={handleConfirmModalDismiss}
         isLoading={isMutating}
       />
 
       <StaffPickerSheet
-        visible={showStaffPicker}
-        onClose={() => setShowStaffPicker(false)}
+        visible={activeModal === 'staffPicker'}
+        onClose={() => {
+          pendingAssignConfirmAfterPickerRef.current = false;
+          setActiveModal(null);
+        }}
+        onDismiss={handleStaffPickerDismiss}
         onSelect={handleSelectStaff}
         currentStaffId={request.worker_id || request.assigned_sitter_id || null}
         staff={staff}
         isLoading={isStaffLoading}
         error={staffError}
         onRefresh={refreshStaff}
-      />
-
-      <ConfirmationModal
-        visible={showAssignConfirmModal}
-        title={request.worker_id ? "Change Staff Assignment?" : "Assign Staff Member?"}
-        message={`Submit assignment of ${selectedStaff?.displayName || 'the selected staff member'} for ${bookingPetLabel(request)}? If accepted by the server, calendar updates and staff notifications may follow.`}
-        onConfirm={handleConfirmAssignment}
-        onCancel={() => setShowAssignConfirmModal(false)}
-        isLoading={isMutating}
       />
     </SafeAreaView>
   );

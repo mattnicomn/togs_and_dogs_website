@@ -15,6 +15,7 @@ import { COLORS } from '../theme/colors';
 interface StaffPickerSheetProps {
   visible: boolean;
   onClose: () => void;
+  onDismiss?: () => void;
   onSelect: (emailOrDisplayName: string, displayName: string) => void;
   currentStaffId: string | null;
   staff: Staff[];
@@ -26,6 +27,7 @@ interface StaffPickerSheetProps {
 export const StaffPickerSheet: React.FC<StaffPickerSheetProps> = ({
   visible,
   onClose,
+  onDismiss,
   onSelect,
   currentStaffId,
   staff,
@@ -61,10 +63,11 @@ export const StaffPickerSheet: React.FC<StaffPickerSheetProps> = ({
       transparent
       animationType="slide"
       visible={visible}
+      onDismiss={onDismiss}
       onRequestClose={onClose}
     >
       <View style={styles.overlay}>
-        <SafeAreaView style={styles.sheetContainer}>
+        <SafeAreaView style={styles.sheetContainer} edges={['bottom', 'left', 'right']}>
           <View style={styles.header}>
             <Text style={styles.title}>Select Staff Member</Text>
             <TouchableOpacity onPress={onClose} style={styles.closeBtn} activeOpacity={0.7}>

@@ -19,6 +19,7 @@ import { PetRequest } from '../types';
 import { COLORS } from '../theme/colors';
 import { useAuth } from '../auth/useAuth';
 import { useStaff } from '../hooks/useStaff';
+import { useAppForeground } from '../hooks/useAppForeground';
 import {
   AdminTabParamList,
   REQUEST_LIST_FILTERS,
@@ -41,6 +42,10 @@ export const RequestListScreen = () => {
   const [error, setError] = useState<string | null>(null);
   const [activeFilter, setActiveFilter] = useState<RequestListFilter>(REQUEST_LIST_FILTERS.pendingReview);
   const activeFilterRef = useRef<RequestListFilter>(REQUEST_LIST_FILTERS.pendingReview);
+  const fetchSeqRef = useRef(0);
+  const focusedRef = useRef(false);
+  const logoutRef = useRef(logout);
+  logoutRef.current = logout;
 
   const filters: FilterPill[] = [
     { label: 'Pending', status: REQUEST_LIST_FILTERS.pendingReview },
@@ -53,6 +58,7 @@ export const RequestListScreen = () => {
   ];
 
   const fetchRequests = useCallback(async (filterStatus: RequestListFilter, showRefreshingIndicator = false) => {
+    const seq = ++fetchSeqRef.current;
     if (showRefreshingIndicator) {
       setIsRefreshing(true);
     } else {
@@ -62,6 +68,7 @@ export const RequestListScreen = () => {
 
     try {
       const data = await getAdminRequests(filterStatus);
+      if (seq !== fetchSeqRef.current) return;
       // Backend returns either array directly or { requests: [] }
       const requestList = Array.isArray(data) ? data : data.requests || [];
       
@@ -72,21 +79,25 @@ export const RequestListScreen = () => {
 
       setRequests(sorted);
     } catch (e: any) {
+      if (seq !== fetchSeqRef.current) return;
       const msg = e.message || '';
       if (msg.includes('session expired') || msg.toLowerCase().includes('expired') || msg.toLowerCase().includes('unauthorized')) {
         setError('Your session expired. Please sign in again.');
-        await logout();
+        await logoutRef.current();
       } else {
         setError(msg || 'Failed to retrieve operational requests. Please retry.');
       }
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
+      focusedRef.current = true;
       const requestedFilter = route.params?.initialFilter;
       const nextFilter = requestedFilter || activeFilterRef.current;
 
@@ -95,12 +106,20 @@ export const RequestListScreen = () => {
       fetchRequests(nextFilter);
 
       return () => {
+        focusedRef.current = false;
+        fetchSeqRef.current += 1;
         if (requestedFilter) {
           navigation.setParams({ initialFilter: undefined });
         }
       };
     }, [fetchRequests, navigation, route.params?.initialFilter])
   );
+
+  useAppForeground(() => {
+    if (focusedRef.current) {
+      void fetchRequests(activeFilterRef.current, true);
+    }
+  });
 
   const handleRefresh = () => {
     fetchRequests(activeFilterRef.current, true);
@@ -115,8 +134,8 @@ export const RequestListScreen = () => {
     fetchRequests(status);
   };
 
-  // Stable header + filter pills rendered outside VirtualizedList context
-  const ListHeader = () => (
+  // Stable header element rendered without remounting an inline component type
+  const listHeaderElement = (
     <View>
       <View style={styles.header}>
         <View>
@@ -212,9 +231,9 @@ export const RequestListScreen = () => {
   // Body content when list is loading or errored
   if (isLoading) {
     return (
-      <SafeAreaView style={styles.container}>
+      <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
         <ContentContainer>
-          <ListHeader />
+          {listHeaderElement}
           <View style={styles.centerContainer}>
             <ActivityIndicator size="large" color={COLORS.primary} />
             <Text style={styles.loadingText}>Fetching booking details...</Text>
@@ -226,9 +245,9 @@ export const RequestListScreen = () => {
 
   if (error) {
     return (
-      <SafeAreaView style={styles.container}>
+      <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
         <ContentContainer>
-          <ListHeader />
+          {listHeaderElement}
           <View style={styles.centerContainer}>
             <Text style={styles.errorIcon}>⚠️</Text>
             <Text style={styles.errorText}>{error}</Text>
@@ -244,7 +263,7 @@ export const RequestListScreen = () => {
   // Single FlatList owns the full scroll surface — header is in ListHeaderComponent,
   // not a ScrollView sibling, which eliminates the VirtualizedList key warning.
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <ContentContainer>
         <FlatList
           data={requests}
@@ -259,7 +278,7 @@ export const RequestListScreen = () => {
               refreshStaff={refreshStaff}
             />
           )}
-          ListHeaderComponent={<ListHeader />}
+          ListHeaderComponent={listHeaderElement}
           refreshControl={
             <RefreshControl
               refreshing={isRefreshing}

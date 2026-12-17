@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   StyleSheet,
   View,
@@ -19,6 +19,7 @@ import { COLORS } from '../theme/colors';
 import { ContentContainer } from '../components/ContentContainer';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { MobileOccurrence, projectOccurrences } from '../utils/occurrences';
+import { useAppForeground } from '../hooks/useAppForeground';
 
 interface ExpandedVisit {
   request_id: string;
@@ -45,6 +46,10 @@ export const ScheduleScreen = () => {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'today' | 'upcoming'>('today');
+  const fetchSeqRef = useRef(0);
+  const focusedRef = useRef(false);
+  const logoutRef = useRef(logout);
+  logoutRef.current = logout;
 
   const formatDisplayDate = (dateStr: string) => {
     if (!dateStr) return '';
@@ -76,6 +81,7 @@ export const ScheduleScreen = () => {
   };
 
   const fetchSchedule = useCallback(async (showRefreshingIndicator = false) => {
+    const seq = ++fetchSeqRef.current;
     if (showRefreshingIndicator) {
       setIsRefreshing(true);
     } else {
@@ -85,6 +91,7 @@ export const ScheduleScreen = () => {
 
     try {
       const data = await getAdminRequests('ALL');
+      if (seq !== fetchSeqRef.current) return;
       const requestList = Array.isArray(data) ? data : data.requests || [];
       
       // Filter for active bookings
@@ -95,6 +102,7 @@ export const ScheduleScreen = () => {
         try { return await getAdminRequest(r.request_id, r.client_id); }
         catch { return { ...r, occurrence_hydration_failed: true }; }
       }));
+      if (seq !== fetchSeqRef.current) return;
 
       const getLocalDateString = (d: Date = new Date()) => {
         const year = d.getFullYear();
@@ -131,27 +139,42 @@ export const ScheduleScreen = () => {
 
       // Sort chronologically by date
       expanded.sort((a, b) => a.date.localeCompare(b.date));
+      if (seq !== fetchSeqRef.current) return;
       setVisits(expanded);
       setOriginalRequests(hydratedRequests);
     } catch (e: any) {
+      if (seq !== fetchSeqRef.current) return;
       const msg = e.message || '';
       if (msg.includes('session expired') || msg.toLowerCase().includes('expired') || msg.toLowerCase().includes('unauthorized')) {
         setError('Your session expired. Please sign in again.');
-        await logout();
+        await logoutRef.current();
       } else {
         setError(msg || 'Failed to retrieve dispatch schedule. Please retry.');
       }
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
+      focusedRef.current = true;
       fetchSchedule();
+      return () => {
+        focusedRef.current = false;
+        fetchSeqRef.current += 1;
+      };
     }, [fetchSchedule])
   );
+
+  useAppForeground(() => {
+    if (focusedRef.current) {
+      void fetchSchedule(true);
+    }
+  });
 
   const handleRefresh = () => {
     fetchSchedule(true);
@@ -282,7 +305,7 @@ export const ScheduleScreen = () => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <Text style={styles.title}>

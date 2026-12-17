@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   StyleSheet,
   View,
@@ -16,6 +16,7 @@ import { COLORS } from '../theme/colors';
 import { PetRequest } from '../types';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { getWorkflowStatusPresentation } from '../utils/workflowStatus';
+import { useAppForeground } from '../hooks/useAppForeground';
 
 const formatDate = (dateStr: string) => {
   if (!dateStr) return '';
@@ -35,8 +36,13 @@ export const BookingsScreen = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
+  const focusedRef = useRef(false);
+  const logoutRef = useRef(logout);
+  logoutRef.current = logout;
 
   const fetchBookings = useCallback(async (showRefreshingIndicator = false) => {
+    const seq = ++fetchSeqRef.current;
     if (showRefreshingIndicator) {
       setIsRefreshing(true);
     } else {
@@ -46,6 +52,7 @@ export const BookingsScreen = () => {
 
     try {
       const data = await getClientRequests();
+      if (seq !== fetchSeqRef.current) return;
       const list: PetRequest[] = Array.isArray(data)
         ? data
         : (data as any).requests || [];
@@ -68,6 +75,7 @@ export const BookingsScreen = () => {
 
       setRequests(list);
     } catch (e: any) {
+      if (seq !== fetchSeqRef.current) return;
       const msg = e.message || '';
       if (
         msg.includes('session expired') ||
@@ -75,21 +83,34 @@ export const BookingsScreen = () => {
         msg.toLowerCase().includes('unauthorized')
       ) {
         setError('Your session expired. Please sign in again.');
-        await logout();
+        await logoutRef.current();
       } else {
         setError(msg || 'Failed to load your appointments. Please try again.');
       }
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
+      focusedRef.current = true;
       fetchBookings();
+      return () => {
+        focusedRef.current = false;
+        fetchSeqRef.current += 1;
+      };
     }, [fetchBookings])
   );
+
+  useAppForeground(() => {
+    if (focusedRef.current) {
+      void fetchBookings(true);
+    }
+  });
 
   const handleRefresh = () => fetchBookings(true);
 
@@ -133,7 +154,7 @@ export const BookingsScreen = () => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <View style={styles.header}>
         <View style={styles.headerTitleRow}>
           <View>
