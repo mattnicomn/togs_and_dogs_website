@@ -4,6 +4,9 @@ This index tracks the evolution of the Tog and Dogs application, including struc
 
 ## 🌟 Featured / Recent
 
+- [**B1 Functional Acceptance Closeout — Togs & Dogs (CLOSED WITH DOCUMENTED EXCEPTIONS; PILOT BLOCKED)**](b1-functional-acceptance-closeout.md) (2026-12-16)
+  - One synthetic booking through A1-A15 on web, Android and iPhone against `main` `47d7046`. Backend integrity, notifications per recipient, calendar cleanup and tenant isolation held.
+  - Exceptions: web workaround for mobile approval, completion-note exception, partial history/inbox checks; open P1 findings recorded by workstream. Documentation only; no deployment.
 - [**CP-5J — Offline Terraform Nested Plan Diff Checker (SOURCE INTEGRATION ONLY — NOT DEPLOYED, NOT PRODUCTION-VALIDATED)**](../planning/cp5j-terraform-plan-diff-checker.md) (2026-11-15)
   - **What merged:** PR #84, squash `e7f099214ac851b17d6bc909ea60fe0cf6bf0e78`, corrected head `10276478bf5d317096a93fb2e1154d8e2b3584cf`, exactly 4 files under `scripts/cp5/`, `tests/cp5/` and `docs/planning/`.
   - **Testing:** 107 synthetic tests and 31/31 targeted mutation tests reported passing; CI 5/5 `SUCCESS`. Synthetic data only.
