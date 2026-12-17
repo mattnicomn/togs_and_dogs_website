@@ -117,8 +117,20 @@ def test_foreign_tenant_child_is_never_mutated(env):
 
 @pytest.mark.parametrize("job_company", [None, ''])
 def test_null_or_empty_tagged_child_is_not_owned(env, job_company):
+    from unittest.mock import patch
+    from handlers import cancellation_handler as ch
     before = _seed(env, 'i6', job_status='ASSIGNED', job_company=job_company)
-    b, codes = _approve(env, 'i6')
+    # B2: an unresolved child tenant tag refuses the APPROVE before any change.
+    refused = decide('i6', 'APPROVE', event=admin_event())
+    assert refused['statusCode'] == 409
+    assert body_of(refused)['code'] == ch.CODE_VISIT_STATE_UNKNOWN
+    assert env.req('i6')['status'] == 'CANCELLATION_REQUESTED'
+    assert env.job('j1', 'i6') == before and _deleted(env) == []
+    env.notify.assert_not_called()
+    # If the tag became unresolved after the guard read (guard bypassed), the real cascade
+    # still never mutates the record.
+    with patch.object(ch, '_visits_in_progress', return_value=[]):
+        b, codes = _approve(env, 'i6')
     assert env.job('j1', 'i6') == before
     assert 'evt-visit' not in _deleted(env)
     assert 'JOB_TENANT_MISMATCH' in codes
