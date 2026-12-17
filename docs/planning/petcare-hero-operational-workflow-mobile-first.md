@@ -1362,6 +1362,22 @@ call it with the server clock (UTC) and the business timezone `America/New_York`
 - Open decisions (not implemented): whole-day rule for legacy/ANYTIME services; any cutoff
   for late starts (none applied); starting on a later date after a missed visit (allowed as
   LATE today); parent booking status wording while a visit is started.
+  *(2026-12-17: the list above is preserved as written on 2026-12-16; the owner's decisions follow.)*
+- Adopted owner decisions (2026-12-17), to be implemented in source on this PR:
+  - Cancellation pending: a new start is refused (409 `VISIT_CANCELLATION_PENDING`); an
+    already-started visit can still be completed. Cancellation APPROVE is refused while a visit
+    is in progress (409 `CANCELLATION_VISIT_IN_PROGRESS`); DENY is unaffected.
+  - ANYTIME and legacy: the whole business-local date, with the existing exact-visit identity
+    rules for ambiguous legacy records.
+  - Late starts: allowed and recorded (`LATE`, visible as "Late start") only through the
+    scheduled business-local date. A service window that crosses midnight (fixed OVERNIGHT) may
+    start until its configured end time on the following day (from the visit or the service
+    configuration; not hardcoded). Later starts are refused (409 `VISIT_START_DATE_PASSED`); no
+    automatic rollover and no bypass. Missed visits wait for the B4 correction workflow.
+  - Terminology: a started visit shows as "In Progress" (display only; no stored status change).
+  - Known limit: the parent cancellation check and the visit write are not one transaction (an
+    atomic check needs `dynamodb:ConditionCheckItem`, not granted to the Lambda role); the APPROVE
+    in-progress guard keeps a racing start from being cancelled mid-visit.
 
 ### Android parity corrections (CP4/CP5 evidence)
 - Verified on Android: owner cancellation denial (CP5), cancellation-pending visibility,
