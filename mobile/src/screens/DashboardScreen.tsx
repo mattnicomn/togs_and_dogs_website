@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { StyleSheet, View, Text, TouchableOpacity, ActivityIndicator, ScrollView, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ContentContainer } from '../components/ContentContainer';
 import { useAuth } from '../auth/useAuth';
 import { getAdminRequests } from '../api/client';
+import { useAppForeground } from '../hooks/useAppForeground';
+import { formatAppVersionLabel } from '../utils/appVersion';
 import { COLORS } from '../theme/colors';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
@@ -23,11 +25,17 @@ export const DashboardScreen = () => {
     weekVisits: number;
   } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const fetchSeqRef = useRef(0);
+  const focusedRef = useRef(false);
+  const logoutRef = useRef(logout);
+  logoutRef.current = logout;
 
-  const fetchDashboardStats = async () => {
+  const fetchDashboardStats = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     setIsLoading(true);
     try {
       const data = await getAdminRequests('ALL');
+      if (seq !== fetchSeqRef.current) return;
       const list: PetRequest[] = Array.isArray(data) ? data : data.requests || [];
       
       const pending = list.filter(r => r.status === REQUEST_LIST_FILTERS.pendingReview).length;
@@ -64,6 +72,7 @@ export const DashboardScreen = () => {
         }
       });
       
+      if (seq !== fetchSeqRef.current) return;
       setStats({
         pending,
         approved,
@@ -72,25 +81,37 @@ export const DashboardScreen = () => {
         weekVisits
       });
     } catch (e: any) {
+      if (seq !== fetchSeqRef.current) return;
       console.warn('Failed to retrieve dashboard stats', e);
       const msg = e.message || '';
       if (msg.includes('session expired') || msg.toLowerCase().includes('expired') || msg.toLowerCase().includes('unauthorized')) {
-        await logout();
+        await logoutRef.current();
       }
       setStats(null);
     } finally {
-      setIsLoading(false);
+      if (seq === fetchSeqRef.current) setIsLoading(false);
     }
-  };
+  }, []);
 
   useFocusEffect(
     React.useCallback(() => {
+      focusedRef.current = true;
       fetchDashboardStats();
-    }, [])
+      return () => {
+        focusedRef.current = false;
+        fetchSeqRef.current += 1;
+      };
+    }, [fetchDashboardStats])
   );
 
+  useAppForeground(() => {
+    if (focusedRef.current) {
+      void fetchDashboardStats();
+    }
+  });
+
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <ContentContainer>
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
           <View style={styles.header}>
@@ -225,6 +246,9 @@ export const DashboardScreen = () => {
         <TouchableOpacity style={styles.button} onPress={logout}>
           <Text style={styles.buttonText}>Log Out</Text>
         </TouchableOpacity>
+        <Text style={styles.versionFooter} testID="app-version-label">
+          {formatAppVersionLabel()}
+        </Text>
         </ScrollView>
       </ContentContainer>
     </SafeAreaView>
@@ -412,5 +436,12 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontSize: 16,
     fontWeight: '700',
+  },
+  versionFooter: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginBottom: 16,
+    fontWeight: '600',
   },
 });

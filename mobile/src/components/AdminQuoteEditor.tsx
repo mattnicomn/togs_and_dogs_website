@@ -4,6 +4,7 @@ import { COLORS } from '../theme/colors';
 import { ConfirmationModal } from './ConfirmationModal';
 import { getAdminRequest, sendAdminQuote, updateAdminQuote } from '../api/client';
 import { centsToDollars, formatQuoteMoney, parseDollarsToCents } from '../utils/quoteMoney';
+import { formatPaymentRequirementLabel } from '../utils/bookingDisplay';
 import type { AdminQuoteUpdatePayload } from '../types';
 
 /**
@@ -475,17 +476,20 @@ const AdminQuoteEditorInner: React.FC<InnerProps> = ({ request, onRequestRefresh
     </>
   );
 
+  const statusText = noQuote ? 'No quote yet' : (STATUS_LABEL[status as string] || `Status unavailable (${status})`);
+  const inputsDisabled = !!busy;
+  const saveDisabled = inputsDisabled || !isDirty || conflict;
+
+  let cardContent: React.ReactNode;
   if (hydration === 'loading') {
-    return (
+    cardContent = (
       <View style={styles.card} testID="admin-quote-loading">
         <Text style={styles.sectionHeader} accessibilityRole="header">Quote</Text>
         <Text style={styles.muted} accessibilityLiveRegion="polite">Loading the latest quote…</Text>
       </View>
     );
-  }
-
-  if (hydration === 'failed') {
-    return (
+  } else if (hydration === 'failed') {
+    cardContent = (
       <View style={styles.card} testID="admin-quote-load-failed">
         <Text style={styles.sectionHeader} accessibilityRole="header">Quote</Text>
         <Text accessibilityRole="alert" style={styles.errorText}>{hydrationError}</Text>
@@ -499,19 +503,15 @@ const AdminQuoteEditorInner: React.FC<InnerProps> = ({ request, onRequestRefresh
         </TouchableOpacity>
       </View>
     );
-  }
-
-  const statusText = noQuote ? 'No quote yet' : (STATUS_LABEL[status as string] || `Status unavailable (${status})`);
-
-  if (!isEditable) {
-    return (
+  } else if (!isEditable) {
+    cardContent = (
       <View style={styles.card} testID="admin-quote-readonly">
         <Text style={styles.sectionHeader} accessibilityRole="header">Quote</Text>
         <Text style={styles.line}>Status: {statusText}</Text>
         {status !== 'NOT_REQUIRED' && (
           <>
             <Text style={styles.line}>Total: {formatQuoteMoney(server?.quote_amount_cents, server?.currency)}</Text>
-            {server?.payment_requirement ? <Text style={styles.line}>Payment requirement: {server.payment_requirement}</Text> : null}
+            {server?.payment_requirement ? <Text style={styles.line}>Payment requirement: {formatPaymentRequirementLabel(server.payment_requirement)}</Text> : null}
             {server?.payment_requirement === 'DEPOSIT'
               ? <Text style={styles.line}>Deposit: {formatQuoteMoney(server?.deposit_amount_cents, server?.currency)}</Text>
               : null}
@@ -528,169 +528,174 @@ const AdminQuoteEditorInner: React.FC<InnerProps> = ({ request, onRequestRefresh
         {messages}
       </View>
     );
+  } else {
+    cardContent = (
+      <View style={styles.card} testID="admin-quote-editor">
+        <Text style={styles.sectionHeader} accessibilityRole="header">Quote</Text>
+        <Text style={styles.line}>Status: {statusText}</Text>
+
+        <Text style={styles.label}>Amount ({form.currency || 'USD'})</Text>
+        <TextInput
+          style={styles.input}
+          accessibilityLabel="Quote amount"
+          keyboardType="decimal-pad"
+          placeholder="0.00"
+          placeholderTextColor={COLORS.textMuted}
+          value={form.amount}
+          editable={!inputsDisabled}
+          onChangeText={amount => edit({ amount })}
+        />
+
+        <Text style={styles.label}>Currency</Text>
+        <TextInput
+          style={styles.input}
+          accessibilityLabel="Quote currency"
+          autoCapitalize="characters"
+          maxLength={3}
+          value={form.currency}
+          editable={!inputsDisabled}
+          onChangeText={currency => edit({ currency })}
+        />
+
+        <Text style={styles.label}>Payment requirement</Text>
+        <View style={styles.chipRow}>
+          {PAYMENT_REQUIREMENTS.map(opt => {
+            const selected = form.paymentRequirement === opt.value;
+            return (
+              <TouchableOpacity
+                key={opt.value}
+                style={[styles.chip, selected && styles.chipSelected]}
+                accessibilityRole="radio"
+                accessibilityState={{ selected, disabled: inputsDisabled }}
+                accessibilityLabel={`Payment requirement ${opt.label}`}
+                disabled={inputsDisabled}
+                onPress={() => edit({ paymentRequirement: opt.value })}
+              >
+                <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{opt.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {form.paymentRequirement === 'DEPOSIT' && (
+          <>
+            <Text style={styles.label}>Deposit amount ({form.currency || 'USD'})</Text>
+            <TextInput
+              style={styles.input}
+              accessibilityLabel="Deposit amount"
+              keyboardType="decimal-pad"
+              placeholder="0.00"
+              placeholderTextColor={COLORS.textMuted}
+              value={form.deposit}
+              editable={!inputsDisabled}
+              onChangeText={deposit => edit({ deposit })}
+            />
+          </>
+        )}
+
+        <Text style={styles.label}>Notes shown to the client</Text>
+        <TextInput
+          style={[styles.input, styles.multiline]}
+          accessibilityLabel="Client-facing quote notes"
+          multiline
+          value={form.notesClient}
+          editable={!inputsDisabled}
+          onChangeText={notesClient => edit({ notesClient })}
+        />
+
+        <Text style={styles.label}>Internal notes (not shown to the client)</Text>
+        <TextInput
+          style={[styles.input, styles.multiline]}
+          accessibilityLabel="Internal quote notes"
+          multiline
+          value={form.notesInternal}
+          editable={!inputsDisabled}
+          onChangeText={notesInternal => edit({ notesInternal })}
+        />
+
+        <Text style={styles.label}>Internal pricing notes (not shown to the client)</Text>
+        <TextInput
+          style={[styles.input, styles.multiline]}
+          accessibilityLabel="Internal pricing notes"
+          multiline
+          value={form.pricingNotes}
+          editable={!inputsDisabled}
+          onChangeText={pricingNotes => edit({ pricingNotes })}
+        />
+
+        {messages}
+
+        {conflict && (
+          <View style={styles.conflictBox} testID="admin-quote-conflict">
+            <Text style={styles.line}>
+              The saved quote changed while you were editing. Latest saved total:{' '}
+              {formatQuoteMoney(server?.quote_amount_cents, server?.currency)}.
+            </Text>
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Keep my changes"
+              disabled={inputsDisabled}
+              onPress={keepMyChanges}
+            >
+              <Text style={styles.secondaryBtnText}>Keep my changes</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.secondaryBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Discard my changes"
+              disabled={inputsDisabled}
+              onPress={discardMyChanges}
+            >
+              <Text style={styles.secondaryBtnText}>Discard my changes</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <TouchableOpacity
+          style={[styles.primaryBtn, saveDisabled && styles.btnDisabled]}
+          accessibilityRole="button"
+          accessibilityLabel="Save quote draft"
+          accessibilityState={{ disabled: saveDisabled }}
+          disabled={saveDisabled}
+          onPress={handleSave}
+        >
+          <Text style={styles.primaryBtnText}>{busy === 'save' ? 'Saving…' : 'Save quote draft'}</Text>
+        </TouchableOpacity>
+
+        {status === 'DRAFT' && (
+          <>
+            {!!sendBlockedReason && <Text style={styles.muted}>{sendBlockedReason}</Text>}
+            <TouchableOpacity
+              style={[styles.secondaryBtn, !canSend && styles.btnDisabled]}
+              accessibilityRole="button"
+              accessibilityLabel="Send quote to client"
+              accessibilityState={{ disabled: !canSend }}
+              disabled={!canSend}
+              onPress={() => setShowSendConfirm(true)}
+            >
+              <Text style={styles.secondaryBtnText}>{busy === 'send' ? 'Sending…' : 'Send quote to client'}</Text>
+            </TouchableOpacity>
+          </>
+        )}
+      </View>
+    );
   }
 
-  const inputsDisabled = !!busy;
-  const saveDisabled = inputsDisabled || !isDirty || conflict;
+  // Keep ConfirmationModal mounted outside editable/readonly branches so transitioning
+  // DRAFT -> SENT never unmounts the native iOS modal mid-dismissal.
   return (
-    <View style={styles.card} testID="admin-quote-editor">
-      <Text style={styles.sectionHeader} accessibilityRole="header">Quote</Text>
-      <Text style={styles.line}>Status: {statusText}</Text>
-
-      <Text style={styles.label}>Amount ({form.currency || 'USD'})</Text>
-      <TextInput
-        style={styles.input}
-        accessibilityLabel="Quote amount"
-        keyboardType="decimal-pad"
-        placeholder="0.00"
-        placeholderTextColor={COLORS.textMuted}
-        value={form.amount}
-        editable={!inputsDisabled}
-        onChangeText={amount => edit({ amount })}
-      />
-
-      <Text style={styles.label}>Currency</Text>
-      <TextInput
-        style={styles.input}
-        accessibilityLabel="Quote currency"
-        autoCapitalize="characters"
-        maxLength={3}
-        value={form.currency}
-        editable={!inputsDisabled}
-        onChangeText={currency => edit({ currency })}
-      />
-
-      <Text style={styles.label}>Payment requirement</Text>
-      <View style={styles.chipRow}>
-        {PAYMENT_REQUIREMENTS.map(opt => {
-          const selected = form.paymentRequirement === opt.value;
-          return (
-            <TouchableOpacity
-              key={opt.value}
-              style={[styles.chip, selected && styles.chipSelected]}
-              accessibilityRole="radio"
-              accessibilityState={{ selected, disabled: inputsDisabled }}
-              accessibilityLabel={`Payment requirement ${opt.label}`}
-              disabled={inputsDisabled}
-              onPress={() => edit({ paymentRequirement: opt.value })}
-            >
-              <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{opt.label}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
-
-      {form.paymentRequirement === 'DEPOSIT' && (
-        <>
-          <Text style={styles.label}>Deposit amount ({form.currency || 'USD'})</Text>
-          <TextInput
-            style={styles.input}
-            accessibilityLabel="Deposit amount"
-            keyboardType="decimal-pad"
-            placeholder="0.00"
-            placeholderTextColor={COLORS.textMuted}
-            value={form.deposit}
-            editable={!inputsDisabled}
-            onChangeText={deposit => edit({ deposit })}
-          />
-        </>
-      )}
-
-      <Text style={styles.label}>Notes shown to the client</Text>
-      <TextInput
-        style={[styles.input, styles.multiline]}
-        accessibilityLabel="Client-facing quote notes"
-        multiline
-        value={form.notesClient}
-        editable={!inputsDisabled}
-        onChangeText={notesClient => edit({ notesClient })}
-      />
-
-      <Text style={styles.label}>Internal notes (not shown to the client)</Text>
-      <TextInput
-        style={[styles.input, styles.multiline]}
-        accessibilityLabel="Internal quote notes"
-        multiline
-        value={form.notesInternal}
-        editable={!inputsDisabled}
-        onChangeText={notesInternal => edit({ notesInternal })}
-      />
-
-      <Text style={styles.label}>Internal pricing notes (not shown to the client)</Text>
-      <TextInput
-        style={[styles.input, styles.multiline]}
-        accessibilityLabel="Internal pricing notes"
-        multiline
-        value={form.pricingNotes}
-        editable={!inputsDisabled}
-        onChangeText={pricingNotes => edit({ pricingNotes })}
-      />
-
-      {messages}
-
-      {conflict && (
-        <View style={styles.conflictBox} testID="admin-quote-conflict">
-          <Text style={styles.line}>
-            The saved quote changed while you were editing. Latest saved total:{' '}
-            {formatQuoteMoney(server?.quote_amount_cents, server?.currency)}.
-          </Text>
-          <TouchableOpacity
-            style={styles.secondaryBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Keep my changes"
-            disabled={inputsDisabled}
-            onPress={keepMyChanges}
-          >
-            <Text style={styles.secondaryBtnText}>Keep my changes</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.secondaryBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Discard my changes"
-            disabled={inputsDisabled}
-            onPress={discardMyChanges}
-          >
-            <Text style={styles.secondaryBtnText}>Discard my changes</Text>
-          </TouchableOpacity>
-        </View>
-      )}
-
-      <TouchableOpacity
-        style={[styles.primaryBtn, saveDisabled && styles.btnDisabled]}
-        accessibilityRole="button"
-        accessibilityLabel="Save quote draft"
-        accessibilityState={{ disabled: saveDisabled }}
-        disabled={saveDisabled}
-        onPress={handleSave}
-      >
-        <Text style={styles.primaryBtnText}>{busy === 'save' ? 'Saving…' : 'Save quote draft'}</Text>
-      </TouchableOpacity>
-
-      {status === 'DRAFT' && (
-        <>
-          {!!sendBlockedReason && <Text style={styles.muted}>{sendBlockedReason}</Text>}
-          <TouchableOpacity
-            style={[styles.secondaryBtn, !canSend && styles.btnDisabled]}
-            accessibilityRole="button"
-            accessibilityLabel="Send quote to client"
-            accessibilityState={{ disabled: !canSend }}
-            disabled={!canSend}
-            onPress={() => setShowSendConfirm(true)}
-          >
-            <Text style={styles.secondaryBtnText}>{busy === 'send' ? 'Sending…' : 'Send quote to client'}</Text>
-          </TouchableOpacity>
-        </>
-      )}
-
+    <>
+      {cardContent}
       <ConfirmationModal
-        visible={showSendConfirm}
+        visible={hydration === 'ready' && isEditable && showSendConfirm}
         title="Send quote to client?"
         message={`This sends the saved quote (${formatQuoteMoney(persistedAmountCents, server?.currency)}) to the client for acceptance. Sending does not approve or schedule the booking. A sent quote can't be edited on mobile.`}
         onConfirm={handleSend}
-        onCancel={() => setShowSendConfirm(false)}
-        isLoading={false}
+        onCancel={() => { if (!busyRef.current) setShowSendConfirm(false); }}
+        isLoading={busy === 'send'}
       />
-    </View>
+    </>
   );
 };
 

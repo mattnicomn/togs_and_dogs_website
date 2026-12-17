@@ -411,20 +411,25 @@ const PanelInner: React.FC<Omit<Props, 'role'>> = ({ request, onAuthoritativeReq
   );
 
   const hasMessages = !!(error || warning || notice || syncWarnings.length);
-  if (phase === 'idle' && !hasMessages) return null;
-  if ((phase === 'ineligible' || phase === 'decided') && !hasMessages) return null;
+  const disabled = busy !== null;
+  // D-4 / O-1 A: Deny only with a verified prior status that the server has not refused.
+  const snapshotPrior = verifiedPriorOf(snapshot);
+  const canDeny = !!snapshotPrior && !denyRefused;
+  const confirmVisible =
+    phase === 'ready' &&
+    (pendingConfirm === 'APPROVE' || (canDeny && pendingConfirm === 'DENY'));
+  const confirmIsDeny = pendingConfirm === 'DENY';
 
+  let cardContent: React.ReactNode = null;
   if (phase === 'loading') {
-    return (
+    cardContent = (
       <View style={styles.card} testID="cancellation-loading">
         <Text style={styles.sectionHeader} accessibilityRole="header">Cancellation request</Text>
         <Text style={styles.muted}>Checking the latest cancellation request…</Text>
       </View>
     );
-  }
-
-  if (phase === 'failed') {
-    return (
+  } else if (phase === 'failed') {
+    cardContent = (
       <View style={styles.card} testID="cancellation-load-failed">
         <Text style={styles.sectionHeader} accessibilityRole="header">Cancellation request</Text>
         {messages}
@@ -433,85 +438,84 @@ const PanelInner: React.FC<Omit<Props, 'role'>> = ({ request, onAuthoritativeReq
         </TouchableOpacity>
       </View>
     );
-  }
+  } else if (phase !== 'ready') {
+    if (hasMessages) {
+      cardContent = (
+        <View style={styles.card} testID="cancellation-result">
+          <Text style={styles.sectionHeader} accessibilityRole="header">Cancellation request</Text>
+          {messages}
+        </View>
+      );
+    }
+  } else {
+    cardContent = (
+      <View style={styles.card} testID="cancellation-decision">
+        <Text style={styles.sectionHeader} accessibilityRole="header">Cancellation requested</Text>
+        <Text style={styles.line}>The client asked to cancel this booking.</Text>
+        {snapshot?.cancellation_reason ? <Text style={styles.line}>Reason: {snapshot.cancellation_reason}</Text> : null}
+        {snapshot?.cancellation_requested_at ? <Text style={styles.muted}>Requested {snapshot.cancellation_requested_at}</Text> : null}
 
-  if (phase !== 'ready') {
-    return (
-      <View style={styles.card} testID="cancellation-result">
-        <Text style={styles.sectionHeader} accessibilityRole="header">Cancellation request</Text>
+        <Text style={styles.label}>Decision note (optional)</Text>
+        <TextInput
+          style={styles.input}
+          accessibilityLabel="Cancellation decision note"
+          placeholder="Optional note recorded with your decision"
+          placeholderTextColor={COLORS.textMuted}
+          multiline
+          maxLength={500}
+          value={note}
+          editable={!disabled}
+          onChangeText={value => { setNote(value); setError(''); }}
+        />
+
         {messages}
+
+        <TouchableOpacity
+          style={[styles.dangerBtn, disabled && styles.btnDisabled]}
+          accessibilityRole="button"
+          accessibilityLabel="Approve Cancellation"
+          accessibilityState={{ disabled, busy: busy === 'APPROVE' }}
+          disabled={disabled}
+          onPress={() => setPendingConfirm('APPROVE')}
+        >
+          <Text style={styles.dangerBtnText}>{busy === 'APPROVE' ? 'Approving…' : 'Approve Cancellation'}</Text>
+        </TouchableOpacity>
+        {canDeny ? (
+          <TouchableOpacity
+            style={[styles.secondaryBtn, disabled && styles.btnDisabled]}
+            accessibilityRole="button"
+            accessibilityLabel="Deny Cancellation"
+            accessibilityState={{ disabled, busy: busy === 'DENY' }}
+            disabled={disabled}
+            onPress={() => setPendingConfirm('DENY')}
+          >
+            <Text style={styles.secondaryBtnText}>{busy === 'DENY' ? 'Denying…' : 'Deny Cancellation'}</Text>
+          </TouchableOpacity>
+        ) : (
+          !denyRefused && <Text style={styles.muted} testID="cancellation-deny-unavailable">{DENY_UNAVAILABLE_MESSAGE}</Text>
+        )}
       </View>
     );
   }
 
-  const disabled = busy !== null;
-  // D-4 / O-1 A: Deny only with a verified prior status that the server has not refused.
-  const snapshotPrior = verifiedPriorOf(snapshot);
-  const canDeny = !!snapshotPrior && !denyRefused;
+  // Keep the single ConfirmationModal mounted outside phase branches so transitioning
+  // ready -> decided/ineligible/idle never unmounts a native iOS modal mid-dismissal.
   return (
-    <View style={styles.card} testID="cancellation-decision">
-      <Text style={styles.sectionHeader} accessibilityRole="header">Cancellation requested</Text>
-      <Text style={styles.line}>The client asked to cancel this booking.</Text>
-      {snapshot?.cancellation_reason ? <Text style={styles.line}>Reason: {snapshot.cancellation_reason}</Text> : null}
-      {snapshot?.cancellation_requested_at ? <Text style={styles.muted}>Requested {snapshot.cancellation_requested_at}</Text> : null}
-
-      <Text style={styles.label}>Decision note (optional)</Text>
-      <TextInput
-        style={styles.input}
-        accessibilityLabel="Cancellation decision note"
-        placeholder="Optional note recorded with your decision"
-        placeholderTextColor={COLORS.textMuted}
-        multiline
-        maxLength={500}
-        value={note}
-        editable={!disabled}
-        onChangeText={value => { setNote(value); setError(''); }}
-      />
-
-      {messages}
-
-      <TouchableOpacity
-        style={[styles.dangerBtn, disabled && styles.btnDisabled]}
-        accessibilityRole="button"
-        accessibilityLabel="Approve Cancellation"
-        accessibilityState={{ disabled, busy: busy === 'APPROVE' }}
-        disabled={disabled}
-        onPress={() => setPendingConfirm('APPROVE')}
-      >
-        <Text style={styles.dangerBtnText}>{busy === 'APPROVE' ? 'Approving…' : 'Approve Cancellation'}</Text>
-      </TouchableOpacity>
-      {canDeny ? (
-        <TouchableOpacity
-          style={[styles.secondaryBtn, disabled && styles.btnDisabled]}
-          accessibilityRole="button"
-          accessibilityLabel="Deny Cancellation"
-          accessibilityState={{ disabled, busy: busy === 'DENY' }}
-          disabled={disabled}
-          onPress={() => setPendingConfirm('DENY')}
-        >
-          <Text style={styles.secondaryBtnText}>{busy === 'DENY' ? 'Denying…' : 'Deny Cancellation'}</Text>
-        </TouchableOpacity>
-      ) : (
-        !denyRefused && <Text style={styles.muted} testID="cancellation-deny-unavailable">{DENY_UNAVAILABLE_MESSAGE}</Text>
-      )}
-
+    <>
+      {cardContent}
       <ConfirmationModal
-        visible={pendingConfirm === 'APPROVE'}
-        title="Approve cancellation?"
-        message={'This cancels the booking and its remaining visits. Completed visits are kept. The server will then try to remove calendar events and notify assigned staff; those steps are best-effort and can fail. This cannot be undone from the app.'}
-        onConfirm={() => decide('APPROVE')}
-        onCancel={() => setPendingConfirm(null)}
+        visible={confirmVisible}
+        title={confirmIsDeny ? 'Deny cancellation?' : 'Approve cancellation?'}
+        message={
+          confirmIsDeny
+            ? `This keeps the booking and returns it to its previous status (${statusLabel(snapshotPrior)}). Visits are not changed. The client is not emailed about this decision.`
+            : 'This cancels the booking and its remaining visits. Completed visits are kept. The server will then try to remove calendar events and notify assigned staff; those steps are best-effort and can fail. This cannot be undone from the app.'
+        }
+        onConfirm={() => { if (pendingConfirm) decide(pendingConfirm); }}
+        onCancel={() => { if (!busyRef.current) setPendingConfirm(null); }}
         isLoading={busy !== null}
       />
-      <ConfirmationModal
-        visible={canDeny && pendingConfirm === 'DENY'}
-        title="Deny cancellation?"
-        message={`This keeps the booking and returns it to its previous status (${statusLabel(snapshotPrior)}). Visits are not changed. The client is not emailed about this decision.`}
-        onConfirm={() => decide('DENY')}
-        onCancel={() => setPendingConfirm(null)}
-        isLoading={busy !== null}
-      />
-    </View>
+    </>
   );
 };
 

@@ -537,7 +537,7 @@ export const MyPetsScreen = () => {
   // Detail view
   if (selectedPet) {
     return (
-      <SafeAreaView style={styles.container}>
+      <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
         <PetDetail
           pet={selectedPet}
           onClose={() => setSelectedPet(null)}
@@ -575,7 +575,7 @@ export const MyPetsScreen = () => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <View style={styles.header}>
         <Text style={styles.title} accessibilityRole="header">My Pets</Text>
         <Text style={styles.subtitle}>Your saved pet profiles</Text>

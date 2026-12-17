@@ -41,10 +41,10 @@ describe('E3B.1 Schedule occurrence hydration safety', () => {
     })));
     mockGetAdminRequest.mockResolvedValue({ ...parent, job_completion_summary: { jobs: [...jobs].reverse() } });
     const view = await render(<ScheduleScreen />);
-    await waitFor(() => expect(view.getAllByText('MORNING')).toHaveLength(2));
-    expect(view.getAllByText('MIDDAY')).toHaveLength(2);
-    expect(view.getAllByText('EVENING')).toHaveLength(2);
-    await fireEvent.press(view.getAllByText('MORNING')[0]);
+    await waitFor(() => expect(view.getAllByText('Morning (6:30 AM–9:30 AM)')).toHaveLength(2));
+    expect(view.getAllByText('Mid-day (10:30 AM–3:30 PM)')).toHaveLength(2);
+    expect(view.getAllByText('Evening (6:00 PM–9:30 PM)')).toHaveLength(2);
+    await fireEvent.press(view.getAllByText('Morning (6:30 AM–9:30 AM)')[0]);
     expect(mockNavigate).toHaveBeenCalledWith('RequestDetail', expect.objectContaining({
       jobId: 'job-0-0', occurrence: expect.objectContaining({ job_id: 'job-0-0' }),
     }));
@@ -54,8 +54,8 @@ describe('E3B.1 Schedule occurrence hydration safety', () => {
     mockGetAdminRequest.mockRejectedValue(new Error('route unavailable'));
     const view = await render(<ScheduleScreen />);
     await waitFor(() => expect(view.getAllByText('Refresh required to identify this visit safely.')).toHaveLength(6));
-    expect(view.getAllByText('MORNING')).toHaveLength(2);
-    await fireEvent.press(view.getAllByText('MORNING')[0]);
+    expect(view.getAllByText('Morning (6:30 AM–9:30 AM)')).toHaveLength(2);
+    await fireEvent.press(view.getAllByText('Morning (6:30 AM–9:30 AM)')[0]);
     expect(mockNavigate).toHaveBeenCalledWith('RequestDetail', expect.objectContaining({
       jobId: undefined,
       occurrence: expect.objectContaining({ job_id: '', actionBlocked: true }),

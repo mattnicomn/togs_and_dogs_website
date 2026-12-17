@@ -8,6 +8,7 @@ interface ConfirmationModalProps {
   message: string;
   onConfirm: () => void;
   onCancel: () => void;
+  onDismiss?: () => void;
   isLoading: boolean;
 }
 
@@ -17,13 +18,15 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
   message,
   onConfirm,
   onCancel,
+  onDismiss,
   isLoading,
 }) => {
   return (
     <Modal
       transparent
-      animationType="fade"
+      animationType="none"
       visible={visible}
+      onDismiss={onDismiss}
       onRequestClose={isLoading ? () => {} : onCancel}
     >
       <View style={styles.overlay}>

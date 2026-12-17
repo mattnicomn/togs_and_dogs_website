@@ -19,6 +19,7 @@ import {
 } from '../api/client';
 import { useAuth } from '../auth/useAuth';
 import { ConfirmationModal } from '../components/ConfirmationModal';
+import { useAppForeground } from '../hooks/useAppForeground';
 import { COLORS } from '../theme/colors';
 import { ClientQuote, ClientQuoteAcceptResponse } from '../types';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
@@ -100,7 +101,7 @@ const PAYMENT_REQUIREMENT_LABEL: Record<string, string> = {
 };
 
 const PAYMENT_STATUS_LABEL: Record<string, string> = {
-  NOT_REQUIRED: 'Not required',
+  NOT_REQUIRED: 'No payment required',
   UNPAID: 'Unpaid',
   PAYMENT_LINK_SENT: 'Payment link sent',
   PARTIALLY_PAID: 'Partially paid',
@@ -135,6 +136,7 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
   const [bookingReadyReason, setBookingReadyReason] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const focusedRef = useRef(false);
   // OPS-3A.3D.1/.2: single stale-response generation for ALL authoritative quote reads
   // (initial/focus/retry fetch AND mutation/409/ambiguous reconciliation). Every read
   // begins a generation and captures its token; a read may only write quote/unavailable/
@@ -211,12 +213,22 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
   useFocusEffect(
     useCallback(() => {
       mountedRef.current = true;
+      focusedRef.current = true;
       fetchQuote();
       return () => {
+        focusedRef.current = false;
         mountedRef.current = false;
       };
     }, [fetchQuote])
   );
+
+  // Foreground resume (e.g. after device lock/unlock): refresh read-only quote
+  // state safely via readGenRef without repeating any pending mutation.
+  useAppForeground(() => {
+    if (!focusedRef.current || mutationLockRef.current) return;
+    setShowAcceptConfirm(false);
+    fetchQuote();
+  });
 
   /**
    * Authoritative refetch used after a mutation, a 409, or an ambiguous network
@@ -349,7 +361,7 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
   // ---- Loading ----
   if (isLoading) {
     return (
-      <SafeAreaView style={styles.centerContainer}>
+      <SafeAreaView style={styles.centerContainer} edges={['bottom', 'left', 'right']}>
         <ActivityIndicator size="large" color={COLORS.primary} accessibilityLabel="Loading booking details" />
         <Text style={styles.mutedText}>Loading your booking...</Text>
       </SafeAreaView>
@@ -359,7 +371,7 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
   // ---- Error (retryable) ----
   if (error) {
     return (
-      <SafeAreaView style={styles.centerContainer}>
+      <SafeAreaView style={styles.centerContainer} edges={['bottom', 'left', 'right']}>
         <Text style={styles.errorIcon}>⚠️</Text>
         <Text style={styles.errorText}>{error}</Text>
         <TouchableOpacity
@@ -377,7 +389,7 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
   // ---- Unavailable (no client-visible quote) ----
   if (unavailable || !quote) {
     return (
-      <SafeAreaView style={styles.centerContainer}>
+      <SafeAreaView style={styles.centerContainer} edges={['bottom', 'left', 'right']}>
         <Text style={styles.emptyIcon}>🐾</Text>
         <Text style={styles.emptyTitle}>No quote available yet</Text>
         <Text style={styles.mutedText}>
@@ -522,7 +534,7 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
       : 'Date to be confirmed';
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['bottom', 'left', 'right']}>
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}

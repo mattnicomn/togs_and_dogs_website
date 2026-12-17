@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { StyleSheet, View, Text, TouchableOpacity, LayoutAnimation, Platform, UIManager } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { PetRequest, Staff } from '../types';
@@ -10,6 +10,7 @@ import { COLORS } from '../theme/colors';
 import { StaffPickerSheet } from './StaffPickerSheet';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { approvalConfirmation, bookingPetLabel } from '../utils/bookingWorkflow';
+import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -45,12 +46,12 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   const canManage = role === 'owner' || role === 'admin';
   const navigation = useNavigation<any>();
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [showStaffPicker, setShowStaffPicker] = useState(false);
-  const [showAssignConfirmModal, setShowAssignConfirmModal] = useState(false);
+  const [activeModal, setActiveModal] = useState<null | 'approve' | 'staffPicker' | 'assignConfirm'>(null);
   const [selectedStaff, setSelectedStaff] = useState<{ emailOrDisplayName: string; displayName: string } | null>(null);
   const [isMutating, setIsMutating] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const mutationLockRef = useRef(false);
+  const pendingAssignConfirmAfterPickerRef = useRef(false);
 
   const handlePressCard = () => {
     if (isDetailView) return;
@@ -71,11 +72,13 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   };
 
   const handleApprove = async () => {
+    if (mutationLockRef.current) return;
+    mutationLockRef.current = true;
     setMutationError(null);
     setIsMutating(true);
     try {
       await reviewRequest(request.request_id, request.client_id, 'APPROVED');
-      setShowConfirmModal(false);
+      setActiveModal(null);
       if (onApproveSuccess) {
         const updated: PetRequest = {
           ...request,
@@ -84,6 +87,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         onApproveSuccess(updated);
       }
     } catch (error: any) {
+      setActiveModal(null);
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         // Safe redirect/session purge if token is expired/unauthorized
@@ -92,6 +96,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         setMutationError(msg || 'An error occurred during approval.');
       }
     } finally {
+      mutationLockRef.current = false;
       setIsMutating(false);
     }
   };
@@ -103,17 +108,31 @@ export const RequestCard: React.FC<RequestCardProps> = ({
       return;
     }
     setMutationError(null);
-    setShowStaffPicker(true);
+    setActiveModal('staffPicker');
   };
 
   const handleSelectStaff = (emailOrDisplayName: string, displayName: string) => {
     setSelectedStaff({ emailOrDisplayName, displayName });
-    setShowStaffPicker(false);
-    setShowAssignConfirmModal(true);
+    if (Platform.OS === 'ios') {
+      // Wait for iOS slide modal onDismiss before presenting the confirmation modal
+      // so two native UIModalPresentationControllers never overlap.
+      pendingAssignConfirmAfterPickerRef.current = true;
+      setActiveModal(null);
+    } else {
+      setActiveModal('assignConfirm');
+    }
+  };
+
+  const handleStaffPickerDismiss = () => {
+    if (pendingAssignConfirmAfterPickerRef.current) {
+      pendingAssignConfirmAfterPickerRef.current = false;
+      setActiveModal('assignConfirm');
+    }
   };
 
   const handleConfirmAssignment = async () => {
-    if (!selectedStaff) return;
+    if (!selectedStaff || mutationLockRef.current) return;
+    mutationLockRef.current = true;
     setMutationError(null);
     setIsMutating(true);
     try {
@@ -127,7 +146,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
       }
 
       await assignWorker(reqId, reqId, clientId, workerId, workerName);
-      setShowAssignConfirmModal(false);
+      setActiveModal(null);
       if (onApproveSuccess) {
         const updated: PetRequest = {
           ...request,
@@ -140,6 +159,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         onApproveSuccess(updated);
       }
     } catch (error: any) {
+      setActiveModal(null);
       const msg = error.message || '';
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         await logout();
@@ -147,6 +167,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         setMutationError(msg || 'An error occurred during staff assignment.');
       }
     } finally {
+      mutationLockRef.current = false;
       setIsMutating(false);
       setSelectedStaff(null);
     }
@@ -155,7 +176,9 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   const isPending = request.status === 'PENDING_REVIEW';
   const isApproved = request.status === 'APPROVED';
   const isAssigned = ['ASSIGNED', 'SCHEDULED', 'JOB_CREATED'].includes(request.status);
-
+  const petDisplay = formatBookingPetDisplay(request);
+  const windowDisplay = formatBookingWindow(request);
+  const hasExplicitWindow = windowDisplay !== 'Schedule not specified';
 
   return (
     <View style={styles.cardWrapper}>
@@ -165,13 +188,13 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         disabled={isDetailView}
         activeOpacity={isDetailView ? 1 : 0.7}
         accessibilityRole={isDetailView ? undefined : 'button'}
-        accessibilityLabel={isDetailView ? undefined : `Care request for ${request.pet_name || 'pet'} by ${request.client_name || 'client'}, status ${request.status}`}
+        accessibilityLabel={isDetailView ? undefined : `Care request for ${petDisplay} by ${request.client_name || 'client'}, status ${request.status}`}
         accessibilityState={isDetailView ? undefined : { expanded: expanded }}
       >
         <View style={styles.header}>
           <View style={styles.headerLeft}>
             <Text style={styles.clientName}>{request.client_name}</Text>
-            <Text style={styles.petText}>🐾 {request.pet_name}</Text>
+            <Text style={styles.petText}>🐾 {petDisplay}</Text>
           </View>
           <StatusBadge status={request.status} />
         </View>
@@ -187,10 +210,10 @@ export const RequestCard: React.FC<RequestCardProps> = ({
               {formatDateRange(request.selected_dates)}
             </Text>
           </View>
-          {request.timeframe ? (
+          {hasExplicitWindow ? (
             <View style={styles.row}>
               <Text style={styles.label}>Window:</Text>
-              <Text style={styles.value}>{request.timeframe}</Text>
+              <Text style={styles.value}>{windowDisplay}</Text>
             </View>
           ) : null}
           {(request.worker_name || request.assigned_sitter) ? (
@@ -212,10 +235,10 @@ export const RequestCard: React.FC<RequestCardProps> = ({
               <Text style={styles.noInstructions}>No special instructions provided.</Text>
             )}
 
-            {request.timeframe && (
+            {hasExplicitWindow && (
               <View style={styles.metaRow}>
                 <Text style={styles.metaLabel}>Preferred Timeframe:</Text>
-                <Text style={styles.metaValue}>{request.timeframe}</Text>
+                <Text style={styles.metaValue}>{windowDisplay}</Text>
               </View>
             )}
 
@@ -235,7 +258,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
             {isPending && canManage && (
               <TouchableOpacity
                 style={styles.approveBtn}
-                onPress={() => setShowConfirmModal(true)}
+                onPress={() => setActiveModal('approve')}
                 disabled={isMutating}
                 activeOpacity={0.8}
                 accessibilityRole="button"
@@ -283,34 +306,46 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         )}
       </TouchableOpacity>
 
-      <ConfirmationModal
-        visible={showConfirmModal}
-        title="Approve Pet Booking?"
-        message={approvalConfirmation(request)}
-        onConfirm={handleApprove}
-        onCancel={() => setShowConfirmModal(false)}
-        isLoading={isMutating}
-      />
+      {canManage && (expanded || activeModal !== null) && (
+        <>
+          <StaffPickerSheet
+            visible={activeModal === 'staffPicker'}
+            onClose={() => {
+              pendingAssignConfirmAfterPickerRef.current = false;
+              setActiveModal(null);
+            }}
+            onDismiss={handleStaffPickerDismiss}
+            onSelect={handleSelectStaff}
+            currentStaffId={request.worker_id || request.assigned_sitter_id || null}
+            staff={staffList}
+            isLoading={isStaffLoading}
+            error={staffError}
+            onRefresh={refreshStaff}
+          />
 
-      <StaffPickerSheet
-        visible={showStaffPicker}
-        onClose={() => setShowStaffPicker(false)}
-        onSelect={handleSelectStaff}
-        currentStaffId={request.worker_id || request.assigned_sitter_id || null}
-        staff={staffList}
-        isLoading={isStaffLoading}
-        error={staffError}
-        onRefresh={refreshStaff}
-      />
-
-      <ConfirmationModal
-        visible={showAssignConfirmModal}
-        title={request.worker_id ? "Change Staff Assignment?" : "Assign Staff Member?"}
-        message={`Submit assignment of ${selectedStaff?.displayName || 'the selected staff member'} for ${bookingPetLabel(request)}? If accepted by the server, calendar updates and staff notifications may follow.`}
-        onConfirm={handleConfirmAssignment}
-        onCancel={() => setShowAssignConfirmModal(false)}
-        isLoading={isMutating}
-      />
+          <ConfirmationModal
+            visible={activeModal === 'approve' || activeModal === 'assignConfirm'}
+            title={
+              activeModal === 'assignConfirm'
+                ? (request.worker_id ? 'Change Staff Assignment?' : 'Assign Staff Member?')
+                : 'Approve Pet Booking?'
+            }
+            message={
+              activeModal === 'assignConfirm'
+                ? `Submit assignment of ${selectedStaff?.displayName || 'the selected staff member'} for ${bookingPetLabel(request)}? If accepted by the server, calendar updates and staff notifications may follow.`
+                : approvalConfirmation(request)
+            }
+            onConfirm={activeModal === 'assignConfirm' ? handleConfirmAssignment : handleApprove}
+            onCancel={() => {
+              if (!mutationLockRef.current) {
+                setActiveModal(null);
+                if (activeModal === 'assignConfirm') setSelectedStaff(null);
+              }
+            }}
+            isLoading={isMutating}
+          />
+        </>
+      )}
     </View>
   );
 };

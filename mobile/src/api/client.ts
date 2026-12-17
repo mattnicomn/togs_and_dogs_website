@@ -51,7 +51,7 @@ const request = async (path: string, method = 'GET', data: any = null, isProtect
           console.log('Silent token refresh succeeded before API call.');
         } else {
           console.warn('Silent refresh failed before API call, forcing session expiration.');
-          throw new Error('Your session expired. Please sign in again.');
+          throw new ApiError('Your session expired. Please sign in again.', 401);
         }
       }
       
