@@ -438,6 +438,185 @@ def test_read_api_reports_cancellation_pending_and_in_progress(env):
     assert jobs["d16"]["execution"]["can_start"] is False
 
 
+# --- Finding 1: start and cancellation request are atomic (both orderings) ----------------------
+
+def test_cancellation_request_landing_before_the_start_transaction_aborts_the_start(env):
+    """Ordering A: the request commits after the start read the parent but before its write."""
+    env.seed(job())
+    real = vx.start_visit_transaction
+
+    def competitor_first(*args, **kwargs):
+        p = env.parent()
+        p["status"] = "CANCELLATION_REQUESTED"
+        env.table.put_item(Item=p)
+        return real(*args, **kwargs)
+
+    with patch("common.visit_execution.start_visit_transaction", side_effect=competitor_first):
+        r = start()
+    assert r["statusCode"] == 409 and body(r)["code"] == vx.VISIT_CANCELLATION_PENDING
+    j = env.get("j1")
+    assert "started_at" not in j and "start_timing" not in j            # no partial write
+    assert [a["action"] for a in j["audit_log"]] == ["WORKER_ASSIGNED"]
+    assert env.parent()["status"] == "CANCELLATION_REQUESTED"
+
+
+def test_start_committed_first_then_request_blocks_approval_until_completion(env):
+    """Ordering B: start commits, then the request; approval waits for the visit to complete."""
+    from handlers import cancellation_handler as ch
+    env.seed(job("a"), job("b", occurrence_date="2026-12-16"))
+    assert start("a")["statusCode"] == 200
+    p = env.parent()
+    p["status"] = "CANCELLATION_REQUESTED"
+    p[ch.PRIOR_STATUS_ATTR] = "ASSIGNED"
+    env.table.put_item(Item=p)
+    assert start("b")["statusCode"] == 409                        # no new start while pending
+    admin = {"requestContext": {"authorizer": {"claims": {"email": "o@example.com", "custom:company_id": TENANT,
+                                                          "cognito:groups": "admin", "email_verified": "true"}}}}
+    decision = {"request_id": REQ, "client_id": CLIENT, "decision": "APPROVE"}
+    with patch.object(ch, "table", env.table), patch("common.cascade.table", env.table), \
+            patch.object(ch, "notify_event") as notify, patch.object(ch, "log_action"), \
+            patch.object(ch, "notify_worker"), \
+            patch("common.google_calendar.delete_event_detailed", return_value=(True, False, None)) as gcal:
+        refused = ch.handle_admin_decision(dict(decision), admin)
+        assert refused["statusCode"] == 409 and body(refused)["code"] == ch.CODE_VISIT_IN_PROGRESS
+        assert env.parent()["status"] == "CANCELLATION_REQUESTED"
+        notify.assert_not_called(); gcal.assert_not_called()
+        assert complete("a")["statusCode"] == 200                  # started visit completes while pending
+        approved = ch.handle_admin_decision(dict(decision), admin)
+    assert approved["statusCode"] == 200 and body(approved)["new_status"] == "CANCELLED"
+    a, b2 = env.get("a"), env.get("b")
+    assert a["status"] == "COMPLETED" and [x["action"] for x in a["audit_log"]].count("JOB_STARTED") == 1
+    assert b2["status"] == "CANCELLED" and "started_at" not in b2
+
+
+def test_parent_tenant_change_before_the_transaction_aborts_the_start(env):
+    env.seed(job())
+    real = vx.start_visit_transaction
+
+    def retag_first(*args, **kwargs):
+        p = env.parent()
+        p["company_id"] = "test_tenant_alpha"
+        env.table.put_item(Item=p)
+        return real(*args, **kwargs)
+
+    with patch("common.visit_execution.start_visit_transaction", side_effect=retag_first):
+        r = start()
+    assert r["statusCode"] in (403, 409)
+    assert "started_at" not in env.get("j1")
+
+
+def test_completing_the_last_visit_never_overwrites_a_pending_cancellation(env):
+    env.seed(job("a", started_at="2026-12-15T15:40:00+00:00"), job("b", started_at="2026-12-15T15:45:00+00:00"),
+             parent_status="CANCELLATION_REQUESTED")
+    assert complete("a")["statusCode"] == 200
+    assert complete("b")["statusCode"] == 200
+    p = env.parent()
+    assert p["status"] == "CANCELLATION_REQUESTED" and int(p["completed_count"]) == 2
+    assert "completed_at" not in p
+
+
+def test_rollup_status_write_loses_to_a_concurrent_parent_change(env):
+    env.seed(job("a", started_at="2026-12-15T15:40:00+00:00"))
+    from common.db import get_item as real_get
+    fired = {"done": False}
+
+    def racing_get(pk, sk):
+        item = real_get(pk, sk)
+        if pk.startswith("REQ#") and not fired["done"]:
+            fired["done"] = True
+            p = env.parent()
+            p["status"] = "CANCELLATION_REQUESTED"       # a request lands after the rollup read
+            env.table.put_item(Item=p)
+        return item
+
+    with patch("handlers.admin_handler.get_item", side_effect=racing_get):
+        assert complete("a")["statusCode"] == 200
+    p = env.parent()
+    assert p["status"] == "CANCELLATION_REQUESTED" and int(p["completed_count"]) == 1
+    assert env.get("a")["status"] == "COMPLETED"
+
+
+def test_start_without_a_verifiable_parent_fails_closed(env):
+    env.seed(job())
+    env.table.delete_item(Key={"PK": f"REQ#{REQ}", "SK": f"CLIENT#{CLIENT}"})
+    r = start()
+    assert r["statusCode"] == 409 and body(r)["code"] == vx.VISIT_BOOKING_UNKNOWN
+    assert "started_at" not in env.get("j1")
+    env.seed(job("j2", client_id=None))
+    r = start("j2")
+    assert r["statusCode"] == 409 and body(r)["code"] == vx.VISIT_BOOKING_UNKNOWN
+
+
+# --- Finding 3: exclusive start deadline, DST and completion across midnight ---------------------
+
+@pytest.mark.parametrize("j, deadline", [
+    (job(), "2026-12-16T05:00:00Z"),                                                  # MIDDAY, EST
+    (job(occurrence_date="2026-03-08", occurrence_window="MORNING"), "2026-03-09T04:00:00Z"),   # DST starts
+    (job(occurrence_date="2026-11-01", occurrence_window="EVENING"), "2026-11-02T05:00:00Z"),   # DST ends
+    (job(service_type="OVERNIGHT", occurrence_window=None, occurrence_date="2026-12-20"), "2026-12-21T12:00:00Z"),
+    (job(service_type="OVERNIGHT", occurrence_window=None, occurrence_date="2026-03-07"), "2026-03-08T11:00:00Z"),
+])
+def test_start_deadline_is_exclusive_before_at_and_after(j, deadline):
+    from datetime import timedelta
+    dl = at(deadline)
+    assert vx.start_deadline(vx.visit_schedule(j)) == dl
+    assert vx.evaluate_start(j, dl - timedelta(seconds=1))[0] is True
+    assert vx.evaluate_start(j, dl)[1] == vx.VISIT_START_DATE_PASSED
+    assert vx.evaluate_start(j, dl + timedelta(seconds=1))[1] == vx.VISIT_START_DATE_PASSED
+
+
+def test_a_started_visit_can_complete_after_midnight(env):
+    env.seed(job())
+    env.clock["now"] = at("2026-12-16T04:00:00Z")      # 23:00 EST on the visit date: late start
+    assert body(start())["start_timing"] == vx.START_LATE
+    env.clock["now"] = at("2026-12-16T06:00:00Z")      # 01:00 EST the next day
+    r = complete()
+    assert r["statusCode"] == 200 and env.get("j1")["completed_at"] == "2026-12-16T06:00:00+00:00"
+
+
+# --- Finding 4: malformed modern schedules never expand to a whole day ---------------------------
+
+@pytest.mark.parametrize("extra", [
+    {"occurrence_window": None},                              # WALK_20MIN requires a window
+    {"occurrence_window": ""},
+    {"occurrence_window": "LUNCH"},                           # unrecognized window id
+    {"occurrence_window": 5},
+    {"service_type": "CHECK_IN", "occurrence_window": None},
+    {"service_type": "OVERNIGHT", "occurrence_window": None, "canonical_fixed_start_time": "25:00"},
+    {"service_type": "MYSTERY", "occurrence_window": "LUNCH"},
+])
+def test_malformed_modern_schedules_are_unknown(extra):
+    j = job(**extra)
+    assert vx.visit_schedule(j) is None
+    assert vx.evaluate_start(j, at("2026-12-15T16:00:00Z"))[1] == vx.VISIT_SCHEDULE_UNKNOWN
+
+
+@pytest.mark.parametrize("extra, kind", [
+    ({"service_type": "WALK_30MIN", "occurrence_window": None}, "date"),     # legacy service
+    ({"service_type": "PET_SITTING", "occurrence_window": None}, "date"),
+    ({"occurrence_window": "ANYTIME"}, "date"),                             # legacy flexible window
+    ({"service_type": "MYSTERY", "occurrence_window": None}, "date"),       # unknown historical service
+    ({"service_type": "OVERNIGHT", "occurrence_window": None}, "fixed"),    # configured fixed times
+    ({"service_type": "CHECK_IN", "occurrence_window": "EVENING"}, "window"),
+])
+def test_genuine_legacy_flexible_and_configured_schedules(extra, kind):
+    assert vx.visit_schedule(job(**extra))["kind"] == kind
+
+
+# --- Finding 5: MIDDAY execution follows the shared service contract (10:30-15:30 Eastern) ------
+
+@pytest.mark.parametrize("now, allowed, code, timing, late", [
+    ("2026-12-15T15:00:00Z", False, vx.VISIT_NOT_YET_STARTABLE, None, False),   # 10:00 EST
+    ("2026-12-15T15:30:00Z", True, None, vx.START_ON_TIME, False),             # 10:30
+    ("2026-12-15T19:00:00Z", True, None, vx.START_ON_TIME, False),             # 14:00
+    ("2026-12-15T20:30:00Z", True, None, vx.START_LATE, True),                 # 15:30 -> Late start
+])
+def test_midday_execution_times_against_the_shared_contract(now, allowed, code, timing, late):
+    ok, c, _m, t, _s = vx.evaluate_start(job(), at(now))
+    assert (ok, c, t) == (allowed, code, timing)
+    assert vx.describe(job(), at(now))["late"] is late
+
+
 def test_web_and_mobile_ui_fixture_matches_backend_rules():
     """The shared UI fixture (used by the web and mobile helper tests) must agree with the backend."""
     import pathlib

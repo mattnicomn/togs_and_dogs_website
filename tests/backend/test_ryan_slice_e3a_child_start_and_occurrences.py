@@ -5,6 +5,8 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from datetime import datetime, timezone
+
 import pytest
 from botocore.exceptions import ClientError
 
@@ -55,7 +57,7 @@ def make_job(job_id="job-1", status="ASSIGNED", worker_id=STAFF_EMAIL, **overrid
         "status": status,
         "worker_id": worker_id,
         "worker_name": "Assigned Sitter",
-        # B2: a past scheduled date, so Start is eligible (recorded as a late start).
+        # B2: the visit's business date; Start tests pin the server clock to it (fixed_clock).
         "start_date": "2020-01-06",
         "audit_log": [{"action": "WORKER_ASSIGNED"}],
     }
@@ -106,9 +108,26 @@ def response_body(response):
     return json.loads(response["body"])
 
 
-def test_assigned_staff_start_is_atomic_and_has_no_external_or_parent_side_effects():
-    job = make_job()
+@pytest.fixture
+def fixed_clock():
+    """B2: deterministic server clock on the visit's own business date (2020-01-06, EST)."""
+    with patch("common.visit_execution.utc_now",
+               return_value=datetime(2020, 1, 6, 15, 0, tzinfo=timezone.utc)) as clock:
+        yield clock
+
+
+def _table_with_parent(parent=None):
+    """B2: the start reads the parent booking strongly before its atomic transaction."""
     mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": parent or make_parent()}
+    return mock_table
+
+
+def test_assigned_staff_start_is_atomic_and_has_no_external_or_parent_side_effects(fixed_clock):
+    # B2: a valid same-day late start (MIDDAY window ended 15:30 EST; now 16:00 EST).
+    fixed_clock.return_value = datetime(2020, 1, 6, 21, 0, tzinfo=timezone.utc)
+    job = make_job(service_type="WALK_20MIN", occurrence_window="MIDDAY", occurrence_date="2020-01-06")
+    mock_table = _table_with_parent()
 
     with (
         patch("handlers.admin_handler.get_item", return_value=job),
@@ -125,17 +144,25 @@ def test_assigned_staff_start_is_atomic_and_has_no_external_or_parent_side_effec
     assert body["started_by"] == STAFF_EMAIL
     assert body["started_at"].endswith("+00:00")
     assert body["idempotent_replay"] is False
+    assert body["start_timing"] == "LATE"
 
-    mock_table.update_item.assert_called_once()
-    call = mock_table.update_item.call_args.kwargs
-    assert call["Key"] == {"PK": "JOB#job-1", "SK": f"REQ#{REQUEST_ID}"}
-    assert call["ConditionExpression"] == (
+    # B2: one atomic TransactWriteItems (JOB update + parent ConditionCheck); no other write.
+    mock_table.update_item.assert_not_called()
+    mock_table.put_item.assert_not_called()
+    mock_table.meta.client.transact_write_items.assert_called_once()
+    items = mock_table.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+    assert [list(i) for i in items] == [["Update"], ["ConditionCheck"]]
+    # Native values: the resource Table's client applies the attribute-value transformer.
+    update, check = items[0]["Update"], items[1]["ConditionCheck"]
+    assert update["Key"] == {"PK": "JOB#job-1", "SK": f"REQ#{REQUEST_ID}"}
+    assert update["ConditionExpression"] == (
         "attribute_not_exists(started_at) AND attribute_not_exists(completed_at) AND #stat = :assigned")
-    assert call["ExpressionAttributeValues"][":assigned"] == "ASSIGNED"
-    assert "#stat" not in call["UpdateExpression"]
-    assert call["ExpressionAttributeValues"][":sat"] == body["started_at"]
-    assert call["ExpressionAttributeValues"][":sby"] == STAFF_EMAIL
-    audit_entry = call["ExpressionAttributeValues"][":n"][0]
+    values = update["ExpressionAttributeValues"]
+    assert values[":assigned"] == "ASSIGNED"
+    assert "#stat" not in update["UpdateExpression"]
+    assert values[":sat"] == body["started_at"]
+    assert values[":sby"] == STAFF_EMAIL
+    audit_entry = values[":n"][0]
     assert audit_entry == {
         "action": "JOB_STARTED",
         "timestamp": body["started_at"],
@@ -143,18 +170,22 @@ def test_assigned_staff_start_is_atomic_and_has_no_external_or_parent_side_effec
         "job_id": "job-1",
         "request_id": REQUEST_ID,
         "start_timing": "LATE",
-        "scheduled_start": "2020-01-06T05:00:00+00:00",
-        "scheduled_end": "2020-01-07T05:00:00+00:00",
+        "scheduled_start": "2020-01-06T15:30:00+00:00",
+        "scheduled_end": "2020-01-06T20:30:00+00:00",
     }
-    assert not any(call_arg.kwargs.get("Key", {}).get("PK", "").startswith("REQ#") for call_arg in mock_table.update_item.call_args_list)
+    # The parent booking is only checked (exists, same tenant, no pending cancellation), never written.
+    assert check["Key"] == {"PK": f"REQ#{REQUEST_ID}", "SK": f"CLIENT#{CLIENT_ID}"}
+    check_values = check["ExpressionAttributeValues"]
+    assert check_values == {":p_requested": "CANCELLATION_REQUESTED", ":p_cancelled": "CANCELLED", ":p_cid": TENANT_ID}
+    assert "UpdateExpression" not in check
     calendar.assert_not_called()
     notify.assert_not_called()
 
 
 @pytest.mark.parametrize("role", ["owner", "admin"])
-def test_existing_administrative_roles_can_start_assigned_job(role):
+def test_existing_administrative_roles_can_start_assigned_job(role, fixed_clock):
     with patch("handlers.admin_handler.get_item", return_value=make_job()), patch(
-        "handlers.admin_handler.table", MagicMock()
+        "handlers.admin_handler.table", _table_with_parent()
     ):
         response = admin_handler(start_event(role=role, email=f"{role}@example.com"), None)
 
@@ -226,16 +257,19 @@ def test_start_replay_returns_original_timestamp_without_duplicate_audit_write()
     mock_table.update_item.assert_not_called()
 
 
-def test_concurrent_start_loser_resolves_from_strongly_consistent_persisted_result():
+def test_concurrent_start_loser_resolves_from_strongly_consistent_persisted_result(fixed_clock):
     original = "2026-08-20T14:31:00+00:00"
     latest_job = make_job(started_at=original, started_by=STAFF_EMAIL)
-    conditional_failure = ClientError(
-        {"Error": {"Code": "ConditionalCheckFailedException", "Message": "condition"}},
-        "UpdateItem",
+    # B2: the start is one transaction; a competing Start makes it cancel.
+    cancelled = ClientError(
+        {"Error": {"Code": "TransactionCanceledException", "Message": "condition"},
+         "CancellationReasons": [{"Code": "ConditionalCheckFailed"}, {"Code": "None"}]},
+        "TransactWriteItems",
     )
     mock_table = MagicMock()
-    mock_table.update_item.side_effect = conditional_failure
-    mock_table.get_item.return_value = {"Item": latest_job}
+    mock_table.meta.client.transact_write_items.side_effect = cancelled
+    reads = {"PK": {"JOB#job-1": latest_job, f"REQ#{REQUEST_ID}": make_parent()}}
+    mock_table.get_item.side_effect = lambda Key, ConsistentRead=False: {"Item": reads["PK"][Key["PK"]]}
 
     with patch("handlers.admin_handler.get_item", return_value=make_job()), patch(
         "handlers.admin_handler.table", mock_table
@@ -246,11 +280,11 @@ def test_concurrent_start_loser_resolves_from_strongly_consistent_persisted_resu
     body = response_body(response)
     assert body["started_at"] == original
     assert body["idempotent_replay"] is True
-    mock_table.update_item.assert_called_once()
-    mock_table.get_item.assert_called_once_with(
-        Key={"PK": "JOB#job-1", "SK": f"REQ#{REQUEST_ID}"},
-        ConsistentRead=True,
-    )
+    mock_table.meta.client.transact_write_items.assert_called_once()
+    mock_table.update_item.assert_not_called()
+    # Every read that decides the outcome is strongly consistent.
+    assert all(c.kwargs.get("ConsistentRead") is True for c in mock_table.get_item.call_args_list)
+    assert {"PK": "JOB#job-1", "SK": f"REQ#{REQUEST_ID}"} in [c.kwargs["Key"] for c in mock_table.get_item.call_args_list]
 
 
 @pytest.mark.parametrize("with_start", [False, True])

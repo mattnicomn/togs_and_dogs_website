@@ -1379,6 +1379,48 @@ call it with the server clock (UTC) and the business timezone `America/New_York`
     atomic check needs `dynamodb:ConditionCheckItem`, not granted to the Lambda role); the APPROVE
     in-progress guard keeps a racing start from being cancelled mid-visit.
 
+### B2 independent review round (2026-12-17, source only)
+
+The "Known limit" bullet above is superseded: the read-based check was not equivalent to atomicity.
+
+- **Start atomicity (review finding 1, OPEN until deployed with IAM):** Start is now one
+  `TransactWriteItems` call: the conditional visit update plus a `ConditionCheck` on the parent
+  booking (exists, same tenant tag, not `CANCELLATION_REQUESTED`, not `CANCELLED`). Nothing else is
+  written. Offline (moto) tests cover both orderings: a request landing before the start's write
+  aborts it with no partial write; a start that committed first blocks approval until the visit
+  completes. **Dependency:** DynamoDB authorizes a `ConditionCheck` operand only with
+  `dynamodb:ConditionCheckItem` (AWS "Using IAM with DynamoDB transactions"); the
+  `dynamodb:TransactWriteItems` entry in `modules/iam/main.tf` grants nothing by itself. Smallest
+  change: add `dynamodb:ConditionCheckItem` to the existing `dynamodb_access` statement (data table
+  ARN only), applied as a separately approved IAM-only targeted change BEFORE any B2 admin deploy.
+  Without it every Start fails with AccessDenied, so it blocks B2 merge/deploy readiness.
+- **In-progress cancellation (finding 2):** APPROVE is refused before any booking write, calendar
+  cleanup or notification while a linked visit is started and not completed
+  (`CANCELLATION_VISIT_IN_PROGRESS`); an unreadable or malformed linked visit fails safe
+  (`CANCELLATION_VISIT_STATE_UNKNOWN`). Visits come from the booking's `job_ids` (the same set the
+  cascade uses); reads use the cascade's read path (eventually consistent). Completing the last visit
+  while a cancellation is pending no longer rolls the booking up to COMPLETED, and the rollup status
+  write is conditioned on the status it read, so a concurrent decision wins.
+- **Start deadline (finding 3):** exclusive, at the later of the next business-local midnight and a
+  cross-midnight window's configured end (America/New_York); tested 1 s before, at and 1 s after,
+  including both 2026 DST changes and an overnight across the March change. A started visit may
+  complete after midnight.
+- **Malformed schedules (finding 4):** an unrecognized window id, a non-string window, a windowed
+  service (`selectable_windows`) without its window, a window the service does not offer, or a fixed
+  service with unreadable times is `VISIT_SCHEDULE_UNKNOWN`, never a whole day. Legacy services,
+  ANYTIME/AFTERNOON and unknown historical services without a window keep the whole business date.
+- **Midday window mismatch (finding 5, not changed):** `shared/constants/service-types.json` MIDDAY
+  is 10:30-15:30 (also MORNING 06:30-09:30, EVENING 18:00-21:30). Booking forms (web `IntakeForm`,
+  Android `IntakeScreen`), job `start_time` and canonical calendar timing use these values, and so
+  does B2. The web owner dashboard (`AdminDashboard.jsx`, two label maps) and the web customer portal
+  (`ClientPortal.jsx`) still show legacy labels: Morning 7-10 AM, Midday 10 AM-2 PM, Afternoon
+  2-5 PM, Evening 5-8 PM. Non-canonical legacy calendar timing uses `WINDOW_START_HOURS` (Midday
+  11:00). Android detail showed "Anytime" for a Midday visit (B1 A12). Effect at Eastern times on a
+  MIDDAY visit date: 10:00 refused (not yet), 10:30 on time, 14:00 on time, 15:30 allowed with Late
+  start. Owner decision needed on the customer-facing commitment before B3/B4 label fixes.
+- **Other cancel/reset paths (not changed here, P1):** see the B2 cascade-path findings in the
+  December 11 checkpoint §20.6.
+
 ### Android parity corrections (CP4/CP5 evidence)
 - Verified on Android: owner cancellation denial (CP5), cancellation-pending visibility,
   staff Start/Complete (CP4), accepted-quote visibility.

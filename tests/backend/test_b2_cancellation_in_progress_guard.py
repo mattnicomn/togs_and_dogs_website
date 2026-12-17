@@ -66,6 +66,48 @@ def test_another_tenants_started_record_does_not_block(env):
     assert ch._visits_in_progress(env.req('p5'), 'p5') == []
 
 
+def test_approve_after_every_visit_completed_changes_no_visit(env):
+    env.seed('p7', status='CANCELLATION_REQUESTED', prior='ASSIGNED',
+             jobs=[('a', 'ASSIGNED', 'w1'), ('b', 'ASSIGNED', 'w1')])
+    for jid in ('a', 'b'):
+        _start(env, jid, 'p7', status='COMPLETED', completed_at='2030-01-01T16:00:00+00:00')
+    before = (env.job('a', 'p7'), env.job('b', 'p7'))
+    res = decide('p7', 'APPROVE')
+    assert res['statusCode'] == 200 and body_of(res)['new_status'] == 'CANCELLED'
+    after = (env.job('a', 'p7'), env.job('b', 'p7'))
+    assert [j['status'] for j in after] == ['COMPLETED', 'COMPLETED']
+    assert [j['completed_at'] for j in after] == [j['completed_at'] for j in before]
+
+
+def test_unverifiable_visit_identity_fails_safe_before_any_change(env):
+    env.seed('p8', status='CANCELLATION_REQUESTED', prior='ASSIGNED', jobs=[('a', 'ASSIGNED', 'w1')])
+    item = env.req('p8')
+    item['job_ids'] = ['a', 7]                      # a malformed linked id
+    env.table.put_item(Item=item)
+    res = decide('p8', 'APPROVE')
+    assert res['statusCode'] == 409 and body_of(res)['code'] == ch.CODE_VISIT_STATE_UNKNOWN
+    assert env.req('p8')['status'] == 'CANCELLATION_REQUESTED'
+    env.notify.assert_not_called()
+    env.gcal.assert_not_called()
+
+
+def test_unreadable_visit_fails_safe_before_any_change(env):
+    from unittest.mock import patch
+    env.seed('p9', status='CANCELLATION_REQUESTED', prior='ASSIGNED', jobs=[('a', 'ASSIGNED', 'w1')])
+    real = env.table.get_item
+
+    def flaky(*args, **kwargs):
+        if kwargs.get('Key', {}).get('PK', '').startswith('JOB#'):
+            raise RuntimeError('read failed')
+        return real(*args, **kwargs)
+
+    with patch.object(ch.table, 'get_item', side_effect=flaky):
+        res = decide('p9', 'APPROVE')
+    assert res['statusCode'] == 409 and body_of(res)['code'] == ch.CODE_VISIT_STATE_UNKNOWN
+    assert env.req('p9')['status'] == 'CANCELLATION_REQUESTED'
+    env.notify.assert_not_called()
+
+
 def test_cancelled_or_missing_visits_do_not_block(env):
     env.seed('p6', status='CANCELLATION_REQUESTED', prior='ASSIGNED',
              jobs=[('a', 'CANCELLED', 'w1')])

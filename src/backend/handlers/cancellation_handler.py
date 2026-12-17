@@ -77,6 +77,8 @@ CODE_NOT_PENDING = 'CANCELLATION_NOT_PENDING'
 CODE_LEGACY_PRIOR_STATUS_UNKNOWN = 'LEGACY_PRIOR_STATUS_UNKNOWN'
 CODE_CYCLE_MISMATCH = 'CANCELLATION_CYCLE_MISMATCH'
 CODE_VISIT_IN_PROGRESS = 'CANCELLATION_VISIT_IN_PROGRESS'
+CODE_VISIT_STATE_UNKNOWN = 'CANCELLATION_VISIT_STATE_UNKNOWN'
+UNKNOWN_VISIT = object()
 
 
 def _visits_in_progress(item, request_id):
@@ -93,10 +95,18 @@ def _visits_in_progress(item, request_id):
     found = []
     for jid in job_ids:
         if not isinstance(jid, str) or not jid:
+            # A linked visit whose identity cannot be established: fail safe.
+            found.append(UNKNOWN_VISIT)
             continue
-        job_item = get_item(f"JOB#{jid}", f"REQ#{request_id}")
+        try:
+            resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"})
+        except Exception as read_err:
+            print(f"WARNING: [B2] Visit state unreadable for JOB#{jid}: {type(read_err).__name__}")
+            found.append(UNKNOWN_VISIT)
+            continue
+        job_item = resp.get('Item') if isinstance(resp, dict) else None
         if not isinstance(job_item, dict) or not job_item:
-            continue
+            continue   # a dangling reference has no visit that could be in progress
         if not owner or not record_belongs_to_company(job_item, owner):
             continue
         if (job_item.get('started_at') and not job_item.get('completed_at')
@@ -345,6 +355,11 @@ def handle_admin_decision(body, event):
         # booking's own visits is in progress. Otherwise the cascade would cancel it
         # mid-visit and delete its calendar event. DENY is unaffected.
         in_progress = _visits_in_progress(item, request_id)
+        if any(v is UNKNOWN_VISIT for v in in_progress):
+            return _conflict(
+                CODE_VISIT_STATE_UNKNOWN,
+                "The state of this booking's visits could not be confirmed. Refresh and try again.",
+                event, current_status=CANCELLATION_REQUESTED)
         if in_progress:
             return _conflict(
                 CODE_VISIT_IN_PROGRESS,

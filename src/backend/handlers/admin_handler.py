@@ -3480,27 +3480,29 @@ def handler(event, context):
             current_status = job.get('status') or 'JOB_CREATED'
 
             # B2 (owner decision 2026-12-17): a pending cancellation request on the parent
-            # booking blocks new starts. Read the parent strongly and tenant-check it. Known
-            # limit: this read and the JOB write below are not one transaction (an atomic
-            # parent ConditionCheck needs dynamodb:ConditionCheckItem, which the Lambda role
-            # does not grant); the cancellation APPROVE guard refuses while a visit is in
-            # progress, so a start that races a new request is never cancelled mid-visit.
-            def _parent_status():
-                client_id = job.get('client_id')
-                if not client_id:
-                    return None
-                parent_item = table.get_item(
-                    Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"},
-                    ConsistentRead=True).get('Item')
-                if not parent_item:
-                    return None
-                _vto(parent_item, event)
-                return parent_item.get('status')
-
+            # booking blocks new starts. The parent booking must be identifiable and owned by
+            # the same tenant; otherwise the start fails closed. The JOB write and a
+            # ConditionCheck on the parent run as ONE TransactWriteItems call, so a
+            # cancellation request can never land between the check and the write.
+            # IAM dependency: the ConditionCheck needs dynamodb:ConditionCheckItem on the data
+            # table (not yet granted to the Lambda role; deploy-blocking, see the PR).
+            if current_status != 'ASSIGNED':
+                _ok, _code, _msg, _t, _s = visit_execution.evaluate_start(job)
+                return _visit_conflict(_code, _msg)
+            client_id = job.get('client_id')
+            if not isinstance(client_id, str) or not client_id:
+                return _visit_conflict(visit_execution.VISIT_BOOKING_UNKNOWN,
+                                       "This visit's booking could not be verified. Ask the office to fix it.")
+            parent_key = {'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"}
+            parent_item = table.get_item(Key=parent_key, ConsistentRead=True).get('Item')
+            if not isinstance(parent_item, dict) or not parent_item:
+                return _visit_conflict(visit_execution.VISIT_BOOKING_UNKNOWN,
+                                       "This visit's booking could not be verified. Ask the office to fix it.")
             try:
-                parent_status = _parent_status()
+                _vto(parent_item, event)
             except PermissionError:
                 return error(403, "Forbidden", event)
+            parent_status = parent_item.get('status')
 
             # B2: authoritative server time + business timezone decide eligibility.
             now_dt = visit_execution.utc_now()
@@ -3522,16 +3524,13 @@ def handler(event, context):
             }
 
             try:
-                table.update_item(
-                    Key=job_key,
-                    UpdateExpression=(
+                visit_execution.start_visit_transaction(
+                    table, job_key, parent_key, parent_item,
+                    update_expression=(
                         "SET started_at = :sat, started_by = :sby, start_timing = :st, updated_at = :now, "
                         "updated_by = :ub, audit_log = list_append(if_not_exists(audit_log, :empty_list), :n)"
                     ),
-                    ConditionExpression=("attribute_not_exists(started_at) AND attribute_not_exists(completed_at) "
-                                         "AND #stat = :assigned"),
-                    ExpressionAttributeNames={"#stat": "status"},
-                    ExpressionAttributeValues={
+                    values={
                         ":sat": now,
                         ":sby": started_by,
                         ":st": start_timing,
@@ -3544,9 +3543,12 @@ def handler(event, context):
                 )
             except Exception as start_err:
                 error_code = getattr(start_err, 'response', {}).get('Error', {}).get('Code')
-                if error_code != 'ConditionalCheckFailedException':
-                    print(f"ERROR: Failed to start JOB#{job_id}: {start_err}")
+                if error_code not in ('ConditionalCheckFailedException', 'TransactionCanceledException'):
+                    print(f"ERROR: Failed to start JOB#{job_id}: {type(start_err).__name__}")
                     return internal_error("Failed to start visit", event)
+                # The parent may have changed (e.g. a cancellation request) since it was read.
+                latest_parent = table.get_item(Key=parent_key, ConsistentRead=True).get('Item') or {}
+                parent_status = latest_parent.get('status') if isinstance(latest_parent, dict) else None
 
                 # A competing Start or terminal transition won. Read strongly so a
                 # successful competing Start resolves as an idempotent replay.
@@ -3770,26 +3772,47 @@ def handler(event, context):
                 })
 
             parent_status = parent_req.get('status')
-            if all_completed and parent_status != 'COMPLETED':
+            base_update_expr, base_vals = parent_update_expr, dict(parent_expr_vals)
+            # B2: completing the last visit while a cancellation is pending (or after it was
+            # approved) must not overwrite that decision state; the rollup status write is
+            # conditioned on the parent status it observed, so a concurrent decision wins.
+            rollup = (all_completed and parent_status != 'COMPLETED'
+                      and parent_status not in ('CANCELLATION_REQUESTED', 'CANCELLED'))
+            rollup_condition = {}
+            if rollup:
                 # Auto-rollup: complete parent
                 parent_update_expr += ", #stat = :s, completed_at = :cat, completed_by = :cby"
                 parent_expr_vals.update({
                     ":s": "COMPLETED",
                     ":cat": now,
-                    ":cby": user_email
+                    ":cby": user_email,
+                    ":obs": parent_status,
                 })
                 parent_expr_names["#stat"] = "status"
+                rollup_condition = {"ConditionExpression": "#stat = :obs"}
                 parent_status = "COMPLETED"
 
-            table.update_item(
-                Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{job.get('client_id')}"},
-                UpdateExpression=parent_update_expr,
-                ExpressionAttributeValues=parent_expr_vals,
-                **(dict(ExpressionAttributeNames=parent_expr_names) if parent_expr_names else {})
-            )
+            parent_key = {'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{job.get('client_id')}"}
+            try:
+                table.update_item(
+                    Key=parent_key,
+                    UpdateExpression=parent_update_expr,
+                    ExpressionAttributeValues=parent_expr_vals,
+                    **(dict(ExpressionAttributeNames=parent_expr_names) if parent_expr_names else {}),
+                    **rollup_condition
+                )
+            except Exception as rollup_err:
+                rollup_code = getattr(rollup_err, 'response', {}).get('Error', {}).get('Code')
+                if not (rollup and rollup_code == 'ConditionalCheckFailedException'):
+                    raise
+                # The parent changed concurrently: record the completion counts only.
+                rollup = False
+                parent_status = (table.get_item(Key=parent_key, ConsistentRead=True).get('Item') or {}).get('status')
+                table.update_item(Key=parent_key, UpdateExpression=base_update_expr,
+                                  ExpressionAttributeValues=base_vals)
 
 
-            if all_completed and parent_req.get('status') != 'COMPLETED':
+            if rollup:
                 log_action(
                     event,
                     "AUTO_ROLLUP_COMPLETED",

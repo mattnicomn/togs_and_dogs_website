@@ -41,6 +41,7 @@ VISIT_SCHEDULE_UNKNOWN = "VISIT_SCHEDULE_UNKNOWN"
 VISIT_NOT_YET_STARTABLE = "VISIT_NOT_YET_STARTABLE"
 VISIT_NOT_STARTED = "VISIT_NOT_STARTED"
 VISIT_CANCELLATION_PENDING = "VISIT_CANCELLATION_PENDING"
+VISIT_BOOKING_UNKNOWN = "VISIT_BOOKING_UNKNOWN"
 VISIT_START_DATE_PASSED = "VISIT_START_DATE_PASSED"
 
 START_ON_TIME = "ON_TIME"
@@ -107,25 +108,44 @@ def visit_schedule(job, zone=_zone):
     if d is None:
         return None
     meta = _SERVICES.get(job.get("service_type")) or {}
-    fixed = job.get("occurrence_schedule_mode") == "fixed" or job.get("canonical_schedule_mode") == "fixed"
+    mode = meta.get("scheduleMode")
+    fixed = (job.get("occurrence_schedule_mode") == "fixed" or job.get("canonical_schedule_mode") == "fixed"
+             or mode == "fixed")
     if fixed:
+        # A fixed-schedule visit with unreadable times is malformed, never a whole day.
         start_t = _parse_hhmm(job.get("canonical_fixed_start_time") or meta.get("fixedStartTime"))
         end_t = _parse_hhmm(job.get("canonical_fixed_end_time") or meta.get("fixedEndTime"))
         crosses = job.get("canonical_crosses_midnight")
         if crosses is None:
             crosses = meta.get("crossesMidnight", False)
-        if start_t and end_t:
-            end_d = d + timedelta(days=1) if crosses else d
-            return {"kind": "fixed", "window": None, "date": d.isoformat(),
-                    "start": local_to_utc(d, start_t, zone), "end": local_to_utc(end_d, end_t, zone)}
+        if not (start_t and end_t):
+            return None
+        end_d = d + timedelta(days=1) if crosses else d
+        return {"kind": "fixed", "window": None, "date": d.isoformat(),
+                "start": local_to_utc(d, start_t, zone), "end": local_to_utc(end_d, end_t, zone)}
     window = job.get("occurrence_window") or job.get("visit_window")
-    wm = _WINDOWS.get(window) if isinstance(window, str) else None
-    start_t = _parse_hhmm((wm or {}).get("start"))
-    end_t = _parse_hhmm((wm or {}).get("end"))
-    if start_t and end_t:
-        return {"kind": "window", "window": window, "date": d.isoformat(),
-                "start": local_to_utc(d, start_t, zone), "end": local_to_utc(d, end_t, zone)}
-    return {"kind": "date", "window": window if isinstance(window, str) else None, "date": d.isoformat(),
+    if isinstance(window, str) and window.strip():
+        wm = _WINDOWS.get(window)
+        if wm is None:
+            return None   # unrecognized window value: malformed, not a whole day
+        start_t = _parse_hhmm(wm.get("start"))
+        end_t = _parse_hhmm(wm.get("end"))
+        if start_t and end_t:
+            allowed = meta.get("allowedWindowIds") or []
+            if allowed and window not in allowed:
+                return None   # a modern service booked with a window it does not offer
+            return {"kind": "window", "window": window, "date": d.isoformat(),
+                    "start": local_to_utc(d, start_t, zone), "end": local_to_utc(d, end_t, zone)}
+        if wm.get("start") is not None or wm.get("end") is not None:
+            return None   # configured window with unreadable times
+        # Genuine legacy flexible windows (ANYTIME, AFTERNOON: no times configured).
+    elif window is not None and not isinstance(window, str):
+        return None
+    elif mode == "selectable_windows":
+        return None   # a modern windowed service without its window is malformed
+    # Legacy / flexible visit: the whole business-local date.
+    return {"kind": "date", "window": window if isinstance(window, str) and window.strip() else None,
+            "date": d.isoformat(),
             "start": local_to_utc(d, time(0, 0), zone), "end": local_to_utc(d + timedelta(days=1), time(0, 0), zone)}
 
 
@@ -193,6 +213,63 @@ def evaluate_start(job, now=None, zone=_zone, parent_status=None):
                 "This visit's scheduled date has passed, so it can no longer be started. "
                 "Contact the office to correct it.", None, sched)
     return True, None, None, (START_LATE if now >= sched["end"] else START_ON_TIME), sched
+
+
+START_JOB_CONDITION = ("attribute_not_exists(started_at) AND attribute_not_exists(completed_at) "
+                       "AND #stat = :assigned")
+START_PARENT_CONDITION = ("attribute_exists(PK) AND (attribute_not_exists(#pstat) OR "
+                          "(#pstat <> :p_requested AND #pstat <> :p_cancelled))")
+
+
+def start_visit_transaction(table, job_key, parent_key, parent_item, update_expression, values):
+    """Write a visit Start atomically with a check of its parent booking.
+
+    One DynamoDB TransactWriteItems call: the conditional JOB update (not started, not
+    completed, ASSIGNED) and a ConditionCheck on the parent REQ (exists, same tenant tag as
+    observed, no pending cancellation request, not cancelled). Either both conditions hold
+    and the start is written, or nothing is written. No other record is written.
+
+    IAM: the ConditionCheck operand is authorized by ``dynamodb:ConditionCheckItem`` and the
+    Update operand by ``dynamodb:UpdateItem`` (the TransactWriteItems action name itself
+    grants nothing). Raises the botocore ClientError (TransactionCanceledException) on a
+    failed condition so the caller can re-read and classify.
+
+    Serialization: ``table`` is a boto3 *resource* Table, whose ``meta.client`` applies the
+    DynamoDB attribute-value transformer itself, so operands are passed as NATIVE Python
+    values (pre-serialized AttributeValues would be double-serialized).
+    """
+    def enc(mapping):
+        return dict(mapping)
+
+    parent_condition = START_PARENT_CONDITION
+    parent_names = {"#pstat": "status"}
+    parent_values = {":p_requested": "CANCELLATION_REQUESTED", ":p_cancelled": "CANCELLED"}
+    if "company_id" in parent_item:
+        parent_condition += " AND #pcid = :p_cid"
+        parent_names["#pcid"] = "company_id"
+        parent_values[":p_cid"] = parent_item["company_id"]
+    else:
+        parent_condition += " AND attribute_not_exists(#pcid)"
+        parent_names["#pcid"] = "company_id"
+    items = [
+        {"Update": {
+            "TableName": table.name,
+            "Key": enc(job_key),
+            "UpdateExpression": update_expression,
+            "ConditionExpression": START_JOB_CONDITION,
+            "ExpressionAttributeNames": {"#stat": "status"},
+            "ExpressionAttributeValues": enc(values),
+        }},
+        {"ConditionCheck": {
+            "TableName": table.name,
+            "Key": enc(parent_key),
+            "ConditionExpression": parent_condition,
+            "ExpressionAttributeNames": parent_names,
+            "ExpressionAttributeValues": enc(parent_values),
+        }},
+    ]
+    table.meta.client.transact_write_items(TransactItems=items)
+    return items
 
 
 def late_start_warning(sched, zone=_zone):
