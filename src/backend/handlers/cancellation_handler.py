@@ -80,35 +80,74 @@ CODE_VISIT_IN_PROGRESS = 'CANCELLATION_VISIT_IN_PROGRESS'
 CODE_VISIT_STATE_UNKNOWN = 'CANCELLATION_VISIT_STATE_UNKNOWN'
 UNKNOWN_VISIT = object()
 
+# A linked visit id is a server-generated UUID; legacy and test ids are short tokens. Anything
+# else (non-string, empty, whitespace, a key delimiter, oversized) is an unverifiable link.
+_VISIT_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$')
+_ABSENT = object()
+
+
+def _linked_visit_ids(item):
+    """B2: every visit id linked to the booking, or None when the link data is malformed.
+
+    The ids are the ones the APPROVE cascade acts on (``job_ids``, else the singular legacy
+    ``job_id``), plus a singular ``job_id`` that is not in ``job_ids``. A booking with neither
+    attribute (or an empty ``job_ids`` list and no ``job_id``) is a genuine parent-only legacy
+    booking and has no linked visits.
+    """
+    raw_ids = item.get('job_ids', _ABSENT)
+    raw_single = item.get('job_id', _ABSENT)
+    ids = []
+    if raw_ids is not _ABSENT and raw_ids is not None:
+        if not isinstance(raw_ids, (list, tuple, set, frozenset)):
+            return None
+        ids = list(raw_ids)
+    if raw_single is not _ABSENT and raw_single is not None and raw_single not in ids:
+        ids.append(raw_single)
+    for jid in ids:
+        if not isinstance(jid, str) or not _VISIT_ID_RE.match(jid):
+            return None
+    return ids
+
 
 def _visits_in_progress(item, request_id):
-    """B2: job ids of this booking's own visits that are started but not completed or cancelled.
+    """B2: classify this booking's linked visits before a cancellation APPROVE.
 
-    Reads each linked JOB with the same read path the APPROVE cascade and calendar cleanup
-    use. Only a JOB verifiably owned by the booking's tenant counts (the cascade never
-    touches other tenants' records either); missing or unreadable records do not block
-    the decision.
+    Returns the ids of the booking's own visits that are started but not completed or
+    cancelled, plus ``UNKNOWN_VISIT`` for every link whose state cannot be confirmed. Any
+    ``UNKNOWN_VISIT`` must refuse the APPROVE before anything is written.
+
+    Each linked JOB is read with a strongly consistent read. A link fails safe
+    (``UNKNOWN_VISIT``) when the booking has no verifiable owner, the link data is malformed,
+    the read fails, the read returns no item, or the item has no verifiable owner. A JOB
+    verifiably owned by another tenant is a confirmed unrelated record: it is not this
+    booking's visit, it never blocks, and it is never read further or changed here.
     """
     from common.tenant_read_scope import effective_record_company
     owner = effective_record_company(item)
-    job_ids = item.get('job_ids') or ([item.get('job_id')] if item.get('job_id') else [])
+    if owner is None:
+        return [UNKNOWN_VISIT]
+    job_ids = _linked_visit_ids(item)
+    if job_ids is None:
+        return [UNKNOWN_VISIT]
     found = []
     for jid in job_ids:
-        if not isinstance(jid, str) or not jid:
-            # A linked visit whose identity cannot be established: fail safe.
-            found.append(UNKNOWN_VISIT)
-            continue
         try:
-            resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"})
+            resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"},
+                                  ConsistentRead=True)
         except Exception as read_err:
-            print(f"WARNING: [B2] Visit state unreadable for JOB#{jid}: {type(read_err).__name__}")
+            print(f"WARNING: [B2] Visit state unreadable: {type(read_err).__name__}")
             found.append(UNKNOWN_VISIT)
             continue
         job_item = resp.get('Item') if isinstance(resp, dict) else None
         if not isinstance(job_item, dict) or not job_item:
-            continue   # a dangling reference has no visit that could be in progress
-        if not owner or not record_belongs_to_company(job_item, owner):
+            found.append(UNKNOWN_VISIT)   # a linked visit that cannot be found
             continue
+        job_owner = effective_record_company(job_item)
+        if job_owner is None:
+            found.append(UNKNOWN_VISIT)   # unresolved or corrupted tenant tag
+            continue
+        if job_owner != owner:
+            continue   # confirmed unrelated tenant record: not this booking's visit
         if (job_item.get('started_at') and not job_item.get('completed_at')
                 and job_item.get('status') not in ('COMPLETED', 'CANCELLED')):
             found.append(jid)
@@ -438,6 +477,21 @@ def handle_admin_decision(body, event):
         condition += " AND attribute_not_exists(#cyc)"
         update_expr += " REMOVE #dcyc"
     audit_entry["cancellation_request_id"] = bound_cycle
+
+    if decision == 'APPROVE':
+        # B2: pin the visit links the in-progress guard checked. If job_ids / job_id changed
+        # after the guard's read, the decision is not applied (reconciled as a 409).
+        for ph_name, ph_value, attr in (('#jids', ':jids', 'job_ids'), ('#jid', ':jid', 'job_id')):
+            names[ph_name] = attr
+            observed_link = item.get(attr, _ABSENT)
+            if observed_link is _ABSENT:
+                condition += f" AND attribute_not_exists({ph_name})"
+            elif observed_link is None:
+                condition += f" AND attribute_type({ph_name}, :null_type)"
+                values[":null_type"] = "NULL"
+            else:
+                condition += f" AND {ph_name} = {ph_value}"
+                values[ph_value] = observed_link
 
     try:
         table.update_item(

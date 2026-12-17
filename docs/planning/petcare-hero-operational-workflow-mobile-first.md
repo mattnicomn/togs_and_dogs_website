@@ -1421,6 +1421,26 @@ The "Known limit" bullet above is superseded: the read-based check was not equiv
 - **Other cancel/reset paths (not changed here, P1):** see the B2 cascade-path findings in the
   December 11 checkpoint §20.6.
 
+### B2 cancellation read corrections (Codex review of `_visits_in_progress`, 2026-12-17, source only)
+
+Supersedes the read-path and "missing visit" wording of finding 2 above.
+- Each linked visit is read with a strongly consistent read. The linked set is `job_ids` plus a
+  singular legacy `job_id` not already in it. A booking with neither (or an empty `job_ids`) is a
+  genuine parent-only legacy booking and stays approvable.
+- `CANCELLATION_VISIT_STATE_UNKNOWN` (409, before any write, audit, SMS, notification or calendar
+  call) when: the booking has no verifiable owner; `job_ids` is not a list/set; an id is not a
+  non-empty token (`[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`, so no whitespace or key delimiter); a read
+  fails; a read returns no item; or a visit's tenant tag is NULL, empty or malformed.
+- A visit verifiably owned by another tenant is a confirmed unrelated record: it never blocks, and
+  the cascade and calendar cleanup never change it. Client-facing messages name no tenant.
+- The APPROVE decision write is additionally conditioned on the `job_ids` / `job_id` values the
+  guard checked (or their absence), so a link added after the guard read is reconciled as
+  `CANCELLATION_STATE_CHANGED` with nothing applied.
+- Ordering: a start cannot commit while the booking is `CANCELLATION_REQUESTED` (the start
+  transaction's parent `ConditionCheck`), and any start that committed before the request is seen by
+  the strongly consistent read. Remaining races are listed in the PR #106 report; the default-mode
+  cascade paths stay P1 (§20.6).
+
 ### Android parity corrections (CP4/CP5 evidence)
 - Verified on Android: owner cancellation denial (CP5), cancellation-pending visibility,
   staff Start/Complete (CP4), accepted-quote visibility.

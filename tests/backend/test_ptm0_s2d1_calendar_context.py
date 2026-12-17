@@ -32,6 +32,9 @@ def world(monkeypatch):
     records = {}
     get = lambda pk, sk: records.get(pk)
     table = Mock()
+    # B2: the cancellation in-progress guard reads linked visits through the table.
+    table.get_item.side_effect = lambda Key, ConsistentRead=False: (
+        {'Item': records[Key['PK']]} if Key['PK'] in records else {})
     table.query.return_value = {'Items': [{'email': 'worker@example.invalid',
         'cognito_sub': 'linked', 'is_active': True, 'is_assignable': True}]}
     for mod in (db, review, cancellation):
@@ -154,9 +157,18 @@ def test_child_mismatch_retains_child_reference(world, handler, child_owner):
     if handler == 'review':
         review.handler(evt, None)
         world[3].assert_not_called()
-    else:
+    elif child_owner:
+        # A child verifiably owned by another tenant is unrelated: it never blocks and is
+        # never touched; the parent's own validated event is still cleaned.
         cancellation.handle_admin_decision(body, evt)
         world[4].assert_called_once_with('parent-event', 'r', company_id='test_tenant_alpha')
+    else:
+        # B2: a child with an unresolved tenant tag refuses the APPROVE before any change.
+        response = cancellation.handle_admin_decision(body, evt)
+        assert response['statusCode'] == 409
+        assert json.loads(response['body'])['code'] == cancellation.CODE_VISIT_STATE_UNKNOWN
+        world[4].assert_not_called()
+        world[1].update_item.assert_not_called()
     assert not any(c.kwargs.get('Key', {}).get('PK') == 'JOB#j' and
                    c.kwargs.get('UpdateExpression') == 'REMOVE google_event_id'
                    for c in world[1].update_item.call_args_list)
