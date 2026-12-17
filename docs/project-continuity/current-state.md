@@ -1,5 +1,15 @@
 # Current Project State
 
+**2026-12-16 B1 functional acceptance closed with documented exceptions; pilot acceptance BLOCKED:** `B1_FUNCTIONAL_ACCEPTANCE_CLOSED_WITH_DOCUMENTED_EXCEPTIONS`.
+- **What ran:** one synthetic two-visit `tog_and_dogs` booking through intake, quote, approval, assignment, visit execution, cancellation deny and approve, notifications and calendar on web, Android 1.0.0 (5) and iPhone 1.0.0 (7). Backend source `main` `47d7046` (B1A #104, B1B #105).
+- **Backend held:** per-visit state, calendar cleanup of only the cancelled visit, one notification per recipient with no duplicates, tenant isolation, 0 Lambda errors.
+- **Exceptions and blockers:** mobile approval blocked (approval done on web); completion note not met with a mandatory retest; iOS navigation failures; queue/history parity gaps; N2 cancellation email lists the completed date. Backend replay not executed; customer mailbox not accessed.
+- **Ryan testing:** paused. **Rollback:** not requested. **Next:** owner decision on the B2 readiness review of Draft PR #106.
+- Details: [B1 closeout record](../release-notes/b1-functional-acceptance-closeout.md); task board [December 11 checkpoint §20](december-11-delivery-checkpoint.md#20-b1-functional-acceptance-closeout-and-b2-readiness-2026-12-16).
+- **Gates unchanged:** `CP5_SAVED_PLAN_STATUS=NEVER_APPLY`; `W1_PRODUCTION_RELEASE_AUTHORIZED=NO`; `W3C2_UNTARGETED_APPLY_ACTIVATES_W1=YES`.
+
+---
+
 **2026-11-20 Owner direction: PILOT-FIRST (Togs & Dogs operational pilot by 2026-12-11):** `PILOT_FIRST_TOGS_AND_DOGS`.
 - **Togs & Dogs (`tog_and_dogs`) is the first operational customer business, not the SaaS brand.** PetCare Hero is USMISSIONHERO's enterprise SaaS platform.
 - **Priority:** Togs & Dogs end to end for Ryan and his team: intake, meet & greet, quotes, approval, staff assignment, visits, completion, cancellations, notifications and calendar. Android-first device validation with shared iOS compatibility; iPhone internal acceptance afterwards; no public App Store release.

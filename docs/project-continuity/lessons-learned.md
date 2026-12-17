@@ -13,6 +13,9 @@
 | **Do not run production smoke tests without exact data/action approval** | 18N showed that even "safe" test bookings have calendar/notification side effects. |
 | **Targeted git add only** | `git add .` risks committing secrets, plans, scratch files. |
 | **Document completion summaries without private data** | Counts and pass/fail only; no usernames, emails, or passwords. |
+| **Read embedded history before claiming a record is lost** | B1 (2026-12-16): a cancellation request id was first reported as missing because the check skipped the booking's embedded audit history. |
+| **State acceptance windows in UTC and business time together** | B1 (2026-12-16): a UTC run start was misreported in EST in a summary; the verifier window itself was correct. |
+| **Distinguish UI duplicate prevention from backend replay** | B1 (2026-12-16): a hidden button proves the UI path only; backend replay needs its own approved test. |
 
 ## Technical Lessons
 
