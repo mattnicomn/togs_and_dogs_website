@@ -147,7 +147,7 @@ aws logs filter-log-events \
   --profile usmissionhero-website-prod
 ```
 
-> **Normal:** A completed health-check log entry with no auth errors. If you see `token_revoked`, `oauth_error`, or `refresh_failed`, Google Calendar needs reauthorization — see [google-calendar-reauthorization.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/google-calendar-reauthorization.md).
+> **Normal:** A completed health-check log entry with no auth errors. If you see `token_revoked`, `oauth_error`, or `refresh_failed`, Google Calendar needs reauthorization — see [google-calendar-reauthorization.md](google-calendar-reauthorization.md).
 
 ---
 
@@ -272,13 +272,13 @@ Also check the admin settings panel in the portal for any reconnection alert bad
 
 | Signal | Threshold | Action |
 |---|---|---|
-| **CloudWatch alarm fires** | Any alarm in `ALARM` state | Investigate immediately. Check the specific Lambda log group for the triggering error. See [emergency-response-checklist.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/emergency-response-checklist.md). |
+| **CloudWatch alarm fires** | Any alarm in `ALARM` state | Investigate immediately. Check the specific Lambda log group for the triggering error. See [emergency-response-checklist.md](emergency-response-checklist.md). |
 | **Lambda unhandled errors** | Any `Unhandled error` in a handler log | Read the full stack trace. If it's calendar-related, check Google auth. If it's DynamoDB-related, check table health. |
 | **Postmark hard bounce / spam complaint** | Any new entry | Check if the address is a real client. If so, contact the client to resolve their inbox. If it's a test/junk address, no action needed. |
 | **Postmark quota at 80%** | `NOTIFICATION_QUOTA_WARNING` in logs at 80% | Monitor more closely. No action yet, but plan for a limit increase if volume continues. |
 | **Postmark quota at 90%** | `NOTIFICATION_QUOTA_WARNING` in logs at 90% | Evaluate whether to increase `POSTMARK_MONTHLY_LIMIT` via Terraform or reduce notification volume. |
-| **Postmark quota at 100%** | Hard stop active — sends blocked | Immediate action required. Increase `POSTMARK_MONTHLY_LIMIT` via Terraform deploy or disable hard stop (`POSTMARK_QUOTA_HARD_STOP=false`). See [notification-system-runbook.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/notification-system-runbook.md). |
-| **Google Calendar auth error** | `token_revoked`, `oauth_error`, or `refresh_failed` in google-auth logs | Reauthorize immediately via the Settings panel in the portal. See [google-calendar-reauthorization.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/google-calendar-reauthorization.md). |
+| **Postmark quota at 100%** | Hard stop active — sends blocked | Immediate action required. Increase `POSTMARK_MONTHLY_LIMIT` via Terraform deploy or disable hard stop (`POSTMARK_QUOTA_HARD_STOP=false`). See [notification-system-runbook.md](notification-system-runbook.md). |
+| **Google Calendar auth error** | `token_revoked`, `oauth_error`, or `refresh_failed` in google-auth logs | Reauthorize immediately via the Settings panel in the portal. See [google-calendar-reauthorization.md](google-calendar-reauthorization.md). |
 | **Failed notification records > 0** | Any `status: failed` in the ledger | Review the notification log entry. If it's a transient failure, re-approval of the booking may re-trigger. If persistent, investigate the Lambda logs for that request. |
 | **Repeated Lambda errors (same handler, same day)** | 3+ errors in 24 hours from the same function | Treat as a production incident. Check log details, assess impact on real client requests, escalate if bookings are affected. |
 | **Portal returns 502 / 500** | Any HTTP 5xx from the portal URL | Check API Gateway logs and the relevant handler Lambda. May indicate a deployment issue or DynamoDB connectivity problem. |
@@ -297,7 +297,7 @@ Only use these during active incidents. These require a Terraform deploy to appl
 | Route all sends to test inbox | `NOTIFICATION_TEST_RECIPIENT_OVERRIDE=mbn@usmissionhero.com` | All emails go to this address only — protects real clients during debugging |
 | Switch to log-only mode | `NOTIFICATION_PROVIDER=log_only` | No external API calls — all notification activity only logged |
 
-See [notification-system-runbook.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/notification-system-runbook.md) for full details.
+See [notification-system-runbook.md](notification-system-runbook.md) for full details.
 
 ---
 
@@ -315,8 +315,8 @@ See [notification-system-runbook.md](file:///c:/Users/mattn/OneDrive/Desktop/tog
 
 | Document | Purpose |
 |---|---|
-| [notification-system-runbook.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/notification-system-runbook.md) | Postmark quota ops, suppression management, kill switches |
-| [emergency-response-checklist.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/emergency-response-checklist.md) | Step-by-step incident response for outages and sync failures |
-| [google-calendar-reauthorization.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/google-calendar-reauthorization.md) | How to reconnect Google Calendar after token expiry |
-| [admin-quick-reference.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/operations/admin-quick-reference.md) | Business operations reference for Ryan/Matthew |
-| [production-smoke-test-checklist.md](file:///c:/Users/mattn/OneDrive/Desktop/togs_and_dogs_website/docs/validation/production-smoke-test-checklist.md) | Repeatable E2E smoke test after deployments |
+| [notification-system-runbook.md](notification-system-runbook.md) | Postmark quota ops, suppression management, kill switches |
+| [emergency-response-checklist.md](emergency-response-checklist.md) | Step-by-step incident response for outages and sync failures |
+| [google-calendar-reauthorization.md](google-calendar-reauthorization.md) | How to reconnect Google Calendar after token expiry |
+| [admin-quick-reference.md](admin-quick-reference.md) | Business operations reference for Ryan/Matthew |
+| [production-smoke-test-checklist.md](../validation/production-smoke-test-checklist.md) | Repeatable E2E smoke test after deployments |
