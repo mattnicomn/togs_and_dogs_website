@@ -26,6 +26,7 @@ import ClientProfileCard from './ClientProfileCard';
 import StaffProfileCard from './StaffProfileCard';
 import '../Admin.css';
 import { formatFollowupFailure } from '../utils/cancellationFollowups';
+import { formatBookingPetDisplay, formatBookingWindow, resolvePaymentBadge } from '../utils/bookingDisplay';
 
 // ---------------------------------------------------------------------------
 // WEB-CANCEL-1: owner/admin cancellation decision (explicit Approve / Deny / Dismiss).
@@ -937,16 +938,11 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     return SERVICE_TYPES.services[serviceType]?.labelLong || serviceType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
   };
 
-  const getVisitWindowLabel = (windowVal) => {
-    if (!windowVal) return 'Anytime';
-    const friendly = {
-      'MORNING': 'Morning (7–10 AM)',
-      'MIDDAY': 'Midday (10 AM–2 PM)',
-      'AFTERNOON': 'Afternoon (2–5 PM)',
-      'EVENING': 'Evening (5–8 PM)',
-      'ANYTIME': 'Anytime'
-    };
-    return friendly[windowVal] || windowVal;
+  const getVisitWindowLabel = (itemOrWindow) => {
+    if (itemOrWindow && typeof itemOrWindow === 'object') {
+      return formatBookingWindow(itemOrWindow);
+    }
+    return formatBookingWindow({ visit_window: itemOrWindow });
   };
   
   const getAccessStatus = (user) => {
@@ -1479,30 +1475,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   };
 
   const renderPaymentStatusChip = (item) => {
-    const status = (item.payment_status || 'unpaid').toLowerCase();
-    const config = {
-      paid: {
-        label: 'Paid',
-        style: { backgroundColor: '#ecfdf5', color: '#065f46', borderColor: '#a7f3d0' }
-      },
-      payment_link_sent: {
-        label: 'Payment Link Sent',
-        style: { backgroundColor: '#eff6ff', color: '#1e40af', borderColor: '#bfdbfe' }
-      },
-      waived: {
-        label: 'Waived',
-        style: { backgroundColor: '#fffbeb', color: '#b45309', borderColor: '#fde68a' }
-      },
-      refunded: {
-        label: 'Refunded',
-        style: { backgroundColor: '#faf5ff', color: '#6b21a8', borderColor: '#e9d5ff' }
-      },
-      unpaid: {
-        label: 'Unpaid',
-        style: { backgroundColor: '#f3f4f6', color: '#374151', borderColor: '#e5e7eb' }
-      }
-    };
-    const current = config[status] || config.unpaid;
+    const current = resolvePaymentBadge(item);
     return (
       <span 
         className="status-chip" 
@@ -1514,7 +1487,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
           borderRadius: '4px',
           fontWeight: 'bold',
           textTransform: 'uppercase',
-          ...current.style
+          ...current.chipStyle
         }}
       >
         {current.label}
@@ -2530,14 +2503,12 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
       // A. Daily Sitter Dispatch Sheet (Release 9D)
       const WINDOW_ORDER = { 'MORNING': 1, 'MIDDAY': 2, 'AFTERNOON': 3, 'EVENING': 4, 'ANYTIME': 5 };
-      const FRIENDLY_WINDOWS = { 'MORNING': 'Morning (7-10 AM)', 'MIDDAY': 'Midday (10 AM-2 PM)', 'AFTERNOON': 'Afternoon (2-5 PM)', 'EVENING': 'Evening (5-8 PM)', 'ANYTIME': 'Anytime' };
       const getWindowOrder = (win) => {
         const key = (win || '').toUpperCase();
         return WINDOW_ORDER[key] || 99;
       };
-      const getFriendlyWindow = (win) => {
-        const key = (win || '').toUpperCase();
-        return FRIENDLY_WINDOWS[key] || win || 'Anytime';
+      const getFriendlyWindow = (job, parentReq) => {
+        return formatBookingWindow(parentReq || job, job);
       };
       const getFriendlyService = (svc) => {
         const key = (svc || '').toUpperCase();
@@ -2623,9 +2594,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
         return sanitizeRow({
           "Visit Date": formatDateFriendly(j.occurrence_date || j.start_date),
           "Staff / Sitter": j.worker_name || 'Unassigned',
-          "Visit Window / Time": getFriendlyWindow(j.visit_windows?.[0] || j.visit_window || 'ANYTIME'),
+          "Visit Window / Time": getFriendlyWindow(j, parent),
           "Client Name": j.client_name || parent?.client_name || '',
-          "Pet Name(s)": j.pet_name || parent?.pet_names || '',
+          "Pet Name(s)": formatBookingPetDisplay(j, '') || formatBookingPetDisplay(parent, ''),
           "Service Type": getFriendlyService(j.service_type),
           "Address / Location": address ? address.substring(0, 100) : '',
           "Phone / Contact": phone,
@@ -5602,8 +5573,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                           </span>
                           {/* Release 2: Display multi-select visit windows with backward compat */}
                           <span className="badge-window">
-                            {(item.visit_windows || [item.visit_window || 'ANYTIME'])
-                              .map(w => getVisitWindowLabel(w)).join(', ')}
+                            {getVisitWindowLabel(item)}
                           </span>
                           {/* Release 2: Preferred sitter badge (informational) */}
                           {item.preferred_sitter_name && (
@@ -6949,7 +6919,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                   >
                     <option value="ANYTIME">Anytime</option>
                     <option value="MORNING">Morning</option>
-                    <option value="MIDDAY">Midday</option>
+                    <option value="MIDDAY">Mid-day</option>
                     <option value="AFTERNOON">Afternoon</option>
                     <option value="EVENING">Evening</option>
                   </select>

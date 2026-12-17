@@ -26,6 +26,11 @@ import { AdminQuoteEditor, mergeQuoteRefresh } from '../components/AdminQuoteEdi
 import { CancellationDecisionPanel } from '../components/CancellationDecisionPanel';
 import { useAppForeground } from '../hooks/useAppForeground';
 import { safeNavigateBack } from '../navigation/navigationSafety';
+import {
+  formatBookingPetDisplay,
+  formatBookingWindow,
+  formatPaymentDisplay,
+} from '../utils/bookingDisplay';
 
 type DetailActiveModal =
   | null
@@ -469,41 +474,14 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     return `${dates[0]} to ${dates[dates.length - 1]} (${dates.length} days)`;
   };
 
-  const renderPaymentStatusBadge = (status: string | undefined) => {
-    const s = (status || '').trim().toLowerCase();
-    let label = 'Unpaid / Not Set';
-    let color = '#374151'; // Dark gray
-    let bgColor = '#f9fafb';
-    let borderColor = '#f3f4f6';
-
-    if (s === 'paid') {
-      label = 'Paid';
-      color = '#065f46'; // Emerald text
-      bgColor = '#ecfdf5'; // Emerald bg
-      borderColor = '#a7f3d0';
-    } else if (s === 'payment_link_sent') {
-      label = 'Link Sent — payment pending';
-      color = '#b45309'; // Amber text
-      bgColor = '#fffbeb'; // Amber bg
-      borderColor = '#fde68a';
-    } else if (s === 'waived') {
-      label = 'Waived';
-      color = '#4b5563'; // Gray text
-      bgColor = '#f3f4f6'; // Gray bg
-      borderColor = '#e5e7eb';
-    } else if (s === 'refunded') {
-      label = 'Refunded';
-      color = '#dc2626'; // Red text
-      bgColor = '#fef2f2'; // Red bg
-      borderColor = '#fecaca';
-    }
-
+  const renderPaymentStatusBadge = (bookingRecord: any) => {
+    const payment = formatPaymentDisplay(bookingRecord);
     const info = role === 'staff' ? ' (Informational only)' : '';
 
     return (
-      <View style={[styles.paymentBadge, { backgroundColor: bgColor, borderColor: borderColor }]}>
-        <Text style={[styles.paymentBadgeText, { color: color }]}>
-          {label}{info}
+      <View style={[styles.paymentBadge, { backgroundColor: payment.bgColor, borderColor: payment.borderColor }]}>
+        <Text style={[styles.paymentBadgeText, { color: payment.color }]}>
+          {payment.label}{info}
         </Text>
       </View>
     );
@@ -522,7 +500,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     const client = request.client_name || 'the client';
     
     const visitDate = occurrence?.occurrence_date || selectedDate || (request.selected_dates?.length === 1 ? request.selected_dates[0] : 'Date unavailable');
-    const visitWindow = occurrence?.occurrence_window || occurrence?.start_time || request.timeframe || 'Legacy window';
+    const visitWindow = formatBookingWindow(request, occurrence);
     const dateInfo = `Selected Visit Date: ${visitDate}\nSelected Window: ${visitWindow}`;
 
     return `Confirm completion of the selected care visit for ${pet} (${client}).\n\n${dateInfo}\n\nOnly the exact selected visit is submitted. Other visits are not completed by this action; the booking completes only when all visits are complete.`;
@@ -637,11 +615,11 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
                 const blocked = !resolution.jobId || Boolean(item.actionBlocked);
                 return <TouchableOpacity key={item.job_id || 'blocked-' + index} accessibilityRole="button" disabled={blocked || isRefreshing || isMutating}
                   onPress={() => { setOccurrence(item); setMutationError(null); }}>
-                  <Text>{`Visit ${index + 1}: ${item.occurrence_date || 'Date unavailable'} · ${item.occurrence_window || item.start_time || 'Legacy window'} · ${item.status}`}</Text>
+                  <Text>{`Visit ${index + 1}: ${item.occurrence_date || 'Date unavailable'} · ${formatBookingWindow(request, item)} · ${item.status}`}</Text>
                   {blocked && <Text>Refresh required: exact visit identity unavailable.</Text>}
                 </TouchableOpacity>;
               })}
-              {occurrence && <Text>Selected visit: {occurrence.occurrence_date || 'Date unavailable'} · {occurrence.occurrence_window || occurrence.start_time || 'Legacy window'} · {occurrence.status}</Text>}
+              {occurrence && <Text>Selected visit: {occurrence.occurrence_date || 'Date unavailable'} · {formatBookingWindow(request, occurrence)} · {occurrence.status}</Text>}
             </View>
           )}
           {refreshError && <Text accessibilityRole="alert" style={styles.errorText}>{refreshError}</Text>}
@@ -662,7 +640,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             )}
             {isStarted && <Text style={styles.datesSubText}>Started {new Date(occurrence.started_at).toLocaleString()}</Text>}
             <View style={styles.rowBetween}>
-              <Text style={styles.petTitle}>🐾 {bookingPetLabel(request)}</Text>
+              <Text style={styles.petTitle}>🐾 {formatBookingPetDisplay(request)}</Text>
               <StatusBadge status={request.status} />
             </View>
             
@@ -675,7 +653,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               </View>
               <View style={styles.detailCol}>
                 <Text style={styles.metaLabel}>Window</Text>
-                <Text style={styles.metaValue}>{request.timeframe || 'Anytime'}</Text>
+                <Text style={styles.metaValue}>{formatBookingWindow(request, occurrence)}</Text>
               </View>
             </View>
 
@@ -700,7 +678,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
 
             <View style={styles.metaRow}>
               <Text style={styles.metaLabel}>Payment Status</Text>
-              {renderPaymentStatusBadge(request.payment_status)}
+              {renderPaymentStatusBadge(request)}
             </View>
           </View>
 

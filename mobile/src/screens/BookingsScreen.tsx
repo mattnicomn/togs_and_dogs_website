@@ -17,6 +17,8 @@ import { PetRequest } from '../types';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { getWorkflowStatusPresentation } from '../utils/workflowStatus';
 import { useAppForeground } from '../hooks/useAppForeground';
+import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
+import { formatAppVersionLabel } from '../utils/appVersion';
 
 const formatDate = (dateStr: string) => {
   if (!dateStr) return '';
@@ -116,6 +118,9 @@ export const BookingsScreen = () => {
 
   const renderItem = ({ item }: { item: PetRequest }) => {
     const { label: statusLabel, color: statusColor } = getWorkflowStatusPresentation(item.status);
+    const petDisplay = formatBookingPetDisplay(item);
+    const windowDisplay = formatBookingWindow(item);
+    const hasExplicitWindow = windowDisplay !== 'Schedule not specified';
     const dates = item.selected_dates?.length
       ? item.selected_dates.map(formatDate).join(', ')
       : 'Date TBD';
@@ -126,10 +131,10 @@ export const BookingsScreen = () => {
         activeOpacity={0.7}
         onPress={() => navigation.navigate('ClientRequestDetail', { requestId: item.request_id })}
         accessibilityRole="button"
-        accessibilityLabel={`View booking details for ${item.pet_name}, status ${statusLabel}`}
+        accessibilityLabel={`View booking details for ${petDisplay}, status ${statusLabel}`}
       >
         <View style={styles.cardHeader}>
-          <Text style={styles.petName}>🐾 {item.pet_name}</Text>
+          <Text style={styles.petName}>🐾 {petDisplay}</Text>
           <View style={[styles.statusBadge, { backgroundColor: statusColor + '22', borderColor: statusColor }]}>
             <Text style={[styles.statusText, { color: statusColor }]}>{statusLabel}</Text>
           </View>
@@ -143,6 +148,12 @@ export const BookingsScreen = () => {
           <Text style={styles.detailLabel}>Date(s):</Text>
           <Text style={styles.detailValue} numberOfLines={2}>{dates}</Text>
         </View>
+        {hasExplicitWindow ? (
+          <View style={styles.detailRow}>
+            <Text style={styles.detailLabel}>Window:</Text>
+            <Text style={styles.detailValue}>{windowDisplay}</Text>
+          </View>
+        ) : null}
         {item.worker_name || item.assigned_sitter ? (
           <View style={styles.detailRow}>
             <Text style={styles.detailLabel}>Sitter:</Text>
@@ -232,6 +243,9 @@ export const BookingsScreen = () => {
       >
         <Text style={styles.logoutText}>Log Out</Text>
       </TouchableOpacity>
+      <Text style={styles.versionFooter} testID="app-version-label">
+        {formatAppVersionLabel()}
+      </Text>
     </SafeAreaView>
   );
 };
@@ -418,5 +432,12 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontWeight: '800',
     fontSize: 14,
+  },
+  versionFooter: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginBottom: 12,
+    fontWeight: '600',
   },
 });

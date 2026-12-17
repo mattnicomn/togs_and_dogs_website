@@ -4,6 +4,7 @@ import { COLORS } from '../theme/colors';
 import { ConfirmationModal } from './ConfirmationModal';
 import { getAdminRequest, sendAdminQuote, updateAdminQuote } from '../api/client';
 import { centsToDollars, formatQuoteMoney, parseDollarsToCents } from '../utils/quoteMoney';
+import { formatPaymentRequirementLabel } from '../utils/bookingDisplay';
 import type { AdminQuoteUpdatePayload } from '../types';
 
 /**
@@ -510,7 +511,7 @@ const AdminQuoteEditorInner: React.FC<InnerProps> = ({ request, onRequestRefresh
         {status !== 'NOT_REQUIRED' && (
           <>
             <Text style={styles.line}>Total: {formatQuoteMoney(server?.quote_amount_cents, server?.currency)}</Text>
-            {server?.payment_requirement ? <Text style={styles.line}>Payment requirement: {server.payment_requirement}</Text> : null}
+            {server?.payment_requirement ? <Text style={styles.line}>Payment requirement: {formatPaymentRequirementLabel(server.payment_requirement)}</Text> : null}
             {server?.payment_requirement === 'DEPOSIT'
               ? <Text style={styles.line}>Deposit: {formatQuoteMoney(server?.deposit_amount_cents, server?.currency)}</Text>
               : null}

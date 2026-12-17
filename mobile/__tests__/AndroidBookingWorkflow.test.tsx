@@ -92,8 +92,8 @@ describe('Android booking workflow remediation', () => {
     expect(v.getByText('Change Staff')).toBeTruthy();
     expect(v.queryByText('Start Visit')).toBeNull(); // no exact child selected yet
     await fireEvent.press(v.getByText('Load / refresh visits'));
-    await fireEvent.press(await v.findByText('Visit 2: 2026-10-30 · ANYTIME · ASSIGNED'));
-    expect(v.getByText('Selected visit: 2026-10-30 · ANYTIME · ASSIGNED')).toBeTruthy();
+    await fireEvent.press(await v.findByText('Visit 2: 2026-10-30 · Anytime · ASSIGNED'));
+    expect(v.getByText('Selected visit: 2026-10-30 · Anytime · ASSIGNED')).toBeTruthy();
     expect(v.getByText('Start Visit')).toBeTruthy();
     expect(v.queryByText('Complete Visit')).toBeNull(); // Start precedes Complete
     expect(mockStart).not.toHaveBeenCalled(); expect(mockComplete).not.toHaveBeenCalled(); // hydration/selection never mutate
@@ -103,7 +103,7 @@ describe('Android booking workflow remediation', () => {
     mockRead.mockResolvedValue(booking({ job_ids: ['a', 'b'], job_completion_summary: { jobs: [child('a'), child('b', { occurrence_date: '2026-10-30' })] } }));
     const v = await screen(booking({ job_ids: ['a', 'b'] }));
     await fireEvent.press(v.getByText('Load / refresh visits'));
-    await fireEvent.press(await v.findByText('Visit 2: 2026-10-30 · ANYTIME · ASSIGNED'));
+    await fireEvent.press(await v.findByText('Visit 2: 2026-10-30 · Anytime · ASSIGNED'));
     await fireEvent.press(v.getByText('Start Visit'));
     await waitFor(() => expect(mockStart).toHaveBeenCalledWith('b', 'req-test'));
     await fireEvent.press(v.getByText('Complete Visit'));
@@ -173,7 +173,7 @@ describe('Android booking workflow remediation', () => {
     await fireEvent.press(v.getByText(new RegExp(`^Visit ${to}:`)));
     await fireEvent.press(v.getByText('Complete Visit'));
     expect(v.getByText(new RegExp(`Selected Visit Date: 2026-10-${to === 1 ? '29' : '30'}`))).toBeTruthy();
-    expect(v.getByText(/Selected Window: ANYTIME/)).toBeTruthy();
+    expect(v.getByText(/Selected Window: Anytime/)).toBeTruthy();
     await fireEvent.press(v.getByText('Confirm Mark Visit Completed?'));
     await waitFor(() => expect(mockComplete).toHaveBeenCalledWith(to === 1 ? 'a' : 'b', 'req-test', `Draft ${to}`));
   });

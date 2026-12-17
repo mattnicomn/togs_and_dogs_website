@@ -101,7 +101,7 @@ const PAYMENT_REQUIREMENT_LABEL: Record<string, string> = {
 };
 
 const PAYMENT_STATUS_LABEL: Record<string, string> = {
-  NOT_REQUIRED: 'Not required',
+  NOT_REQUIRED: 'No payment required',
   UNPAID: 'Unpaid',
   PAYMENT_LINK_SENT: 'Payment link sent',
   PARTIALLY_PAID: 'Partially paid',

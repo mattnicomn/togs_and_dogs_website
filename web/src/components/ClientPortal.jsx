@@ -9,6 +9,7 @@ import ClientQuotePanel from './ClientQuotePanel';
 const QUOTE_VISIBLE_STATUSES = ['QUOTE_SENT', 'QUOTED'];
 const LOAD_FAILED_MESSAGE = "We couldn't load your bookings. Please check your connection and try again.";
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels.js';
+import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay.js';
 import { REQUEST_STATUSES } from '../generated/contracts.js';
 import { deriveTenantPresentation, NEUTRAL_PLATFORM_PRESENTATION } from '../utils/tenantPresentation';
 import '../Portal.css';
@@ -36,17 +37,7 @@ const formatDenialDate = (value) => {
   return formatDate(parsed, true);
 };
 
-const getVisitWindowLabel = (windowVal) => {
-  if (!windowVal) return 'Anytime';
-  const friendly = {
-    'MORNING': 'Morning (7–10 AM)',
-    'MIDDAY': 'Midday (10 AM–2 PM)',
-    'AFTERNOON': 'Afternoon (2–5 PM)',
-    'EVENING': 'Evening (5–8 PM)',
-    'ANYTIME': 'Anytime'
-  };
-  return friendly[windowVal] || windowVal;
-};
+const getVisitWindowLabel = (req) => formatBookingWindow(req);
 
 const formatVisitDates = (item) => {
   if (!item) return '';
@@ -362,7 +353,7 @@ const ClientPortal = () => {
               const status = getStatusDisplay(req.status);
               const isScheduled = req.status === 'ASSIGNED' || req.status === 'SCHEDULED';
               const canCancel = ['APPROVED', 'BOOKED', 'ASSIGNED', 'SCHEDULED', 'JOB_CREATED'].includes(req.status);
-              const petNames = req.pet_names || req.pet_name || "---";
+              const petNames = formatBookingPetDisplay(req, '---');
 
               return (
                 <div key={req.PK || req.request_id} className="booking-card card">
@@ -395,8 +386,7 @@ const ClientPortal = () => {
                       <div className="booking-meta-row" style={{ marginTop: '8px' }}>
                         <span>🐕 <strong>{petNames}</strong></span>
                         <span className="booking-time-windows">
-                          ⏰ {(req.visit_windows || [req.visit_window || 'ANYTIME'])
-                               .map(w => getVisitWindowLabel(w)).join(', ')}
+                          ⏰ {getVisitWindowLabel(req)}
                         </span>
                         {isScheduled && req.worker_name && (
                           <span className="booking-worker-label">👤 {req.worker_name}</span>

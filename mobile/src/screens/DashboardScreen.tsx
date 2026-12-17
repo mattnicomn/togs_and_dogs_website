@@ -5,6 +5,7 @@ import { ContentContainer } from '../components/ContentContainer';
 import { useAuth } from '../auth/useAuth';
 import { getAdminRequests } from '../api/client';
 import { useAppForeground } from '../hooks/useAppForeground';
+import { formatAppVersionLabel } from '../utils/appVersion';
 import { COLORS } from '../theme/colors';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
@@ -245,6 +246,9 @@ export const DashboardScreen = () => {
         <TouchableOpacity style={styles.button} onPress={logout}>
           <Text style={styles.buttonText}>Log Out</Text>
         </TouchableOpacity>
+        <Text style={styles.versionFooter} testID="app-version-label">
+          {formatAppVersionLabel()}
+        </Text>
         </ScrollView>
       </ContentContainer>
     </SafeAreaView>
@@ -432,5 +436,12 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontSize: 16,
     fontWeight: '700',
+  },
+  versionFooter: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginBottom: 16,
+    fontWeight: '600',
   },
 });

@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { updateAdminRequestQuote, sendAdminRequestQuote } from '../api/client';
 import { parseDollarsToCents, centsToDollars } from '../utils/quoteMoney';
+import { formatPaymentRequirementLabel } from '../utils/bookingDisplay';
 
 /**
  * W2B/W2C — Canonical owner/admin quote editor (OPS-3A).
@@ -415,7 +416,7 @@ export default function AdminQuoteEditor({ request, userRole, onQuoteUpdated }) 
           </p>
           <div className="aqe-readonly" style={{ marginTop: '12px', fontSize: '0.9rem' }}>
             <p><strong>Amount:</strong> {request?.quote_amount_cents != null ? `${centsToDollars(request.quote_amount_cents)} ${request?.currency || 'USD'}` : '—'}</p>
-            {request?.payment_requirement && <p><strong>Payment requirement:</strong> {request.payment_requirement}</p>}
+            {request?.payment_requirement && <p><strong>Payment requirement:</strong> {formatPaymentRequirementLabel(request.payment_requirement)}</p>}
             {request?.deposit_amount_cents ? <p><strong>Deposit:</strong> {centsToDollars(request.deposit_amount_cents)}</p> : null}
             {request?.quote_notes_client && <p><strong>Client note:</strong> {request.quote_notes_client}</p>}
           </div>

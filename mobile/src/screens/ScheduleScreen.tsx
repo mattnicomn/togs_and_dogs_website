@@ -20,6 +20,12 @@ import { ContentContainer } from '../components/ContentContainer';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { MobileOccurrence, projectOccurrences } from '../utils/occurrences';
 import { useAppForeground } from '../hooks/useAppForeground';
+import {
+  formatBookingPetDisplay,
+  formatBookingWindow,
+  formatPaymentDisplay,
+} from '../utils/bookingDisplay';
+import { formatAppVersionLabel } from '../utils/appVersion';
 
 interface ExpandedVisit {
   request_id: string;
@@ -34,6 +40,7 @@ interface ExpandedVisit {
   assigned_sitter?: string;
   job_id?: string;
   payment_status?: string;
+  payment_requirement?: string | null;
   occurrence: MobileOccurrence;
 }
 
@@ -62,23 +69,8 @@ export const ScheduleScreen = () => {
     });
   };
 
-  const getPaymentLabel = (status: string | undefined) => {
-    const s = (status || '').trim().toLowerCase();
-    if (s === 'paid') return 'Paid';
-    if (s === 'payment_link_sent') return 'Link Sent — pending';
-    if (s === 'waived') return 'Waived';
-    if (s === 'refunded') return 'Refunded';
-    return 'Unpaid / Not Set';
-  };
-
-  const getPaymentColor = (status: string | undefined) => {
-    const s = (status || '').trim().toLowerCase();
-    if (s === 'paid') return '#065f46'; // Emerald
-    if (s === 'payment_link_sent') return '#b45309'; // Amber
-    if (s === 'waived') return '#4b5563'; // Gray
-    if (s === 'refunded') return '#dc2626'; // Red
-    return '#374151'; // Dark gray
-  };
+  const getPaymentPresentation = (item: Pick<ExpandedVisit, 'payment_status' | 'payment_requirement'>) =>
+    formatPaymentDisplay(item);
 
   const fetchSchedule = useCallback(async (showRefreshingIndicator = false) => {
     const seq = ++fetchSeqRef.current;
@@ -122,15 +114,16 @@ export const ScheduleScreen = () => {
                   request_id: req.request_id,
                   client_id: req.client_id,
                   client_name: req.client_name,
-                  pet_name: req.pet_name,
+                  pet_name: formatBookingPetDisplay(req),
                   service_type: req.service_type,
                   date: dateStr,
-                  timeframe: occurrence.occurrence_window || occurrence.start_time || req.timeframe || 'Anytime',
+                  timeframe: formatBookingWindow(req, occurrence),
                   status: occurrence.status,
                   worker_name: occurrence.worker_name || req.worker_name,
                   assigned_sitter: req.assigned_sitter,
                   job_id: occurrence.job_id || undefined,
                   payment_status: req.payment_status,
+                  payment_requirement: req.payment_requirement,
                   occurrence,
                 });
             }
@@ -294,8 +287,8 @@ export const ScheduleScreen = () => {
             </View>
             <View style={styles.detailRow}>
               <Text style={styles.detailLabel}>Payment:</Text>
-              <Text style={[styles.detailValue, { color: getPaymentColor(item.payment_status), fontWeight: '700' }]}>
-                {getPaymentLabel(item.payment_status)}
+              <Text style={[styles.detailValue, { color: getPaymentPresentation(item).color, fontWeight: '700' }]}>
+                {getPaymentPresentation(item).label}
               </Text>
             </View>
           </View>
@@ -405,6 +398,13 @@ export const ScheduleScreen = () => {
             contentContainerStyle={styles.listContent}
             showsVerticalScrollIndicator={false}
             stickySectionHeadersEnabled={true}
+            ListFooterComponent={
+              role === 'staff' ? (
+                <Text style={styles.versionFooter} testID="app-version-label">
+                  {formatAppVersionLabel()}
+                </Text>
+              ) : null
+            }
           />
         </ContentContainer>
       )}
@@ -623,5 +623,13 @@ const styles = StyleSheet.create({
   },
   tabButtonTextActive: {
     color: COLORS.primary,
+  },
+  versionFooter: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginTop: 16,
+    marginBottom: 8,
+    fontWeight: '600',
   },
 });

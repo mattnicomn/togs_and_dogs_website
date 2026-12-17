@@ -10,6 +10,7 @@ import { COLORS } from '../theme/colors';
 import { StaffPickerSheet } from './StaffPickerSheet';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { approvalConfirmation, bookingPetLabel } from '../utils/bookingWorkflow';
+import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -175,7 +176,9 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   const isPending = request.status === 'PENDING_REVIEW';
   const isApproved = request.status === 'APPROVED';
   const isAssigned = ['ASSIGNED', 'SCHEDULED', 'JOB_CREATED'].includes(request.status);
-
+  const petDisplay = formatBookingPetDisplay(request);
+  const windowDisplay = formatBookingWindow(request);
+  const hasExplicitWindow = windowDisplay !== 'Schedule not specified';
 
   return (
     <View style={styles.cardWrapper}>
@@ -185,13 +188,13 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         disabled={isDetailView}
         activeOpacity={isDetailView ? 1 : 0.7}
         accessibilityRole={isDetailView ? undefined : 'button'}
-        accessibilityLabel={isDetailView ? undefined : `Care request for ${request.pet_name || 'pet'} by ${request.client_name || 'client'}, status ${request.status}`}
+        accessibilityLabel={isDetailView ? undefined : `Care request for ${petDisplay} by ${request.client_name || 'client'}, status ${request.status}`}
         accessibilityState={isDetailView ? undefined : { expanded: expanded }}
       >
         <View style={styles.header}>
           <View style={styles.headerLeft}>
             <Text style={styles.clientName}>{request.client_name}</Text>
-            <Text style={styles.petText}>🐾 {request.pet_name}</Text>
+            <Text style={styles.petText}>🐾 {petDisplay}</Text>
           </View>
           <StatusBadge status={request.status} />
         </View>
@@ -207,10 +210,10 @@ export const RequestCard: React.FC<RequestCardProps> = ({
               {formatDateRange(request.selected_dates)}
             </Text>
           </View>
-          {request.timeframe ? (
+          {hasExplicitWindow ? (
             <View style={styles.row}>
               <Text style={styles.label}>Window:</Text>
-              <Text style={styles.value}>{request.timeframe}</Text>
+              <Text style={styles.value}>{windowDisplay}</Text>
             </View>
           ) : null}
           {(request.worker_name || request.assigned_sitter) ? (
@@ -232,10 +235,10 @@ export const RequestCard: React.FC<RequestCardProps> = ({
               <Text style={styles.noInstructions}>No special instructions provided.</Text>
             )}
 
-            {request.timeframe && (
+            {hasExplicitWindow && (
               <View style={styles.metaRow}>
                 <Text style={styles.metaLabel}>Preferred Timeframe:</Text>
-                <Text style={styles.metaValue}>{request.timeframe}</Text>
+                <Text style={styles.metaValue}>{windowDisplay}</Text>
               </View>
             )}
 
