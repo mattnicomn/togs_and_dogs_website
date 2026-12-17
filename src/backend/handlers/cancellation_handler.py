@@ -622,6 +622,13 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     except Exception as ex:
         note_failure("JOB_CASCADE", "JOB_CASCADE_FAILED", ex)
 
+    return cleanup_cancelled_booking_calendar(item, request_id, client_id, note_failure)
+
+
+def cleanup_cancelled_booking_calendar(item, request_id, client_id, note_failure):
+    """Calendar cleanup for a CANCELLED booking (decision APPROVE, its replay, and the direct
+    cancellation paths in common.booking_transition). Idempotent; see
+    _run_idempotent_approve_effects for the preservation rules. Returns a user-facing message."""
     # 2. Google Calendar Removal
     from common.google_calendar import delete_event_detailed
     calendar_msg = ""

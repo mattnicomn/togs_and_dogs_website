@@ -1324,3 +1324,18 @@ dangling id.
   `completed_at`; calendar cleanup protects completed and in-progress visits; direct cancellations
   get their own notification cycle key. Regression tests: each path x {in progress, completed,
   concurrent completion, dangling id, repeat action}. Separate PR after B2.
+- **Implemented in source (2026-12-17, stacked Draft PR on #106, not deployed):**
+  `common/booking_transition.py`. All three paths plan with strongly consistent reads and refuse
+  before any write (in progress, unverifiable visit or tenant, other-booking visit, pending
+  cancellation request, over 100 actions or the size budget). They then commit the booking and every
+  eligible visit in ONE `TransactWriteItems` call, re-checking the observed booking status, tenant
+  and links and each visit's status, tenant, not-started and not-completed. Any failed condition
+  writes nothing.
+  - Completed visits and other-tenant records are never written; Back to Approved never resurrects a
+    cancelled visit.
+  - Calendar cleanup (the cancellation decision's rules) and notices run only after the commit.
+  - A direct cancellation has its own `direct_cancellation_id` for notice deduplication.
+  - Repeats write, audit and notify nothing; a bulk repeat re-runs only the calendar cleanup
+    (recovery).
+  - Re-approval relies on the existing job-handler idempotency guard (no duplicates; tested).
+  - Update operands only, so no `dynamodb:ConditionCheckItem` dependency.
