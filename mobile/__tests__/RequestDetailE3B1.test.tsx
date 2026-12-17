@@ -79,7 +79,13 @@ describe('E3B.1 RequestDetail visit-action safety', () => {
   });
 
   it('uses singular legacy identity without a route ID for Start and Complete', async () => {
-    const startView = await renderDetail({ request: request({ job_id: 'legacy' }), occurrence: occurrence({ job_id: 'legacy', legacy: true }) });
+    // B2: legacy single-visit bookings also need a recorded Start before Complete.
+    const notStarted = await renderDetail({ request: request({ job_id: 'legacy' }), occurrence: occurrence({ job_id: 'legacy', legacy: true }) });
+    expect(notStarted.queryByText('Complete Visit')).toBeNull();
+    expect(notStarted.getByText('Start Visit')).toBeTruthy();
+    await notStarted.unmount();
+
+    const startView = await renderDetail({ request: request({ job_id: 'legacy' }), occurrence: occurrence({ job_id: 'legacy', legacy: true, started_at: '2026-09-01T12:00:00Z' }) });
     await fireEvent.press(startView.getByText('Complete Visit'));
     await fireEvent.press(await startView.findByText('Confirm Mark Visit Completed?'));
     await waitFor(() => expect(mockCompleteJob).toHaveBeenCalledWith('legacy', 'req-1', ''));
@@ -169,5 +175,37 @@ describe('E3B.1 RequestDetail visit-action safety', () => {
       await pending;
     });
     expect(mockStartJob).toHaveBeenCalledTimes(1);
+  });
+
+  // B2 owner decisions (2026-12-17), driven only by the server execution block.
+  it('B2: a pending cancellation hides Start for an unstarted visit but keeps Complete for a started one', async () => {
+    const pending = { cancellation_pending: true, start_available_at: '2000-01-01T10:30:00Z',
+      start_deadline_at: '2999-01-01T05:00:00Z', window_end_at: '2999-01-01T00:00:00Z' };
+    const unstarted = await renderDetail({ request: request({ status: 'CANCELLATION_REQUESTED' }),
+      occurrence: occurrence({ execution: pending }) });
+    expect(unstarted.queryByText('Start Visit')).toBeNull();
+    expect(unstarted.getByText('This visit cannot be started while a cancellation request is pending.')).toBeTruthy();
+    await unstarted.unmount();
+    const started = await renderDetail({ request: request({ status: 'CANCELLATION_REQUESTED' }),
+      occurrence: occurrence({ started_at: '2026-09-01T12:00:00Z', execution: pending }) });
+    expect(started.getByText('Complete Visit')).toBeTruthy();
+    expect(mockStartJob).not.toHaveBeenCalled();
+  });
+
+  it('B2: a visit whose scheduled date has passed cannot be started', async () => {
+    const view = await renderDetail({ request: request(), occurrence: occurrence({ execution: {
+      start_available_at: '2000-01-01T11:30:00Z', window_end_at: '2000-01-01T14:30:00Z',
+      start_deadline_at: '2000-01-02T05:00:00Z' } }) });
+    expect(view.queryByText('Start Visit')).toBeNull();
+    expect(view.getByText(/scheduled date has passed, so it can no longer be started/)).toBeTruthy();
+  });
+
+  it('B2: a started visit shows In Progress, the server start label and a late-start marker', async () => {
+    const view = await renderDetail({ request: request(), occurrence: occurrence({
+      started_at: '2026-09-01T16:00:00Z', start_timing: 'LATE',
+      execution: { started_label: 'Tue, Sep 1 at 12:00 PM' } }) });
+    expect(view.getByText('In Progress')).toBeTruthy();
+    expect(view.getByText(/Started Tue, Sep 1 at 12:00 PM · Late start/)).toBeTruthy();
+    expect(view.getByText('Complete Visit')).toBeTruthy();
   });
 });
