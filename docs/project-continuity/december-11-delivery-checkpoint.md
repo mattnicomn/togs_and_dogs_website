@@ -603,7 +603,29 @@ at all; exit codes always report -1).
 
 ---
 
-## 13. RESUME BLOCK (Active — WEB-CANCEL-1 Live; Android Pilot Build Queued)
+## 13. RESUME BLOCK (Active — B1 Functional Acceptance Closed with Exceptions; Pilot BLOCKED)
+
+- **Timestamp:** 2026-12-16
+- **`origin/main`:** `47d7046042ae33beb78604a075b73f84e2698f4b` (PR #105). Re-verify live before acting.
+- **Production (from the owner's local release record; not re-verified by this docs change):** B1A+B1B
+  backend from `47d7046` on 9 Lambdas (admin, review, cancellation, assign, google-auth, device,
+  ses-feedback, postmark-webhook, platform); intake, job, pet and stripe-webhook unchanged (excluded for
+  Stripe secret drift, W1/R7E gates and the job dependency). Staff SMS disabled. Android 1.0.0 (5) and
+  iOS 1.0.0 (7) built from `47d7046` for internal testing only.
+- **Completed:** B1 functional acceptance A1-A15 on one synthetic `tog_and_dogs` booking; owner approved
+  closeout with documented exceptions. Record: [B1 closeout](../release-notes/b1-functional-acceptance-closeout.md); task board §20.
+- **Blocks the pilot:** P1 items in §20.3 (mobile approval, completion note retest, iOS navigation,
+  cross-platform parity and queues, N2 cancellation content, quote email gap).
+- **Next action:** owner decision on the B2 readiness review of Draft PR #106 (§20.4). No B2 merge or
+  deploy is authorized.
+- **Not yet reconciled here:** the 2026-11-20 to 2026-12-15 period (R1/R2 coordinated release, B1A/B1B
+  merges, mobile builds) is recorded in the owner's local release record; a separate continuity pass is
+  outstanding.
+- **Gates:** `CP5_SAVED_PLAN_STATUS=NEVER_APPLY`; `W1_PRODUCTION_RELEASE_AUTHORIZED=NO`; `W3C2_UNTARGETED_APPLY_ACTIVATES_W1=YES`. Ryan testing paused.
+
+---
+
+### 13.00000 Historical Resume Block (WEB-CANCEL-1 Live; Android Pilot Build Queued) — preserved; superseded by §13 on 2026-12-16
 
 - **Timestamp:** 2026-11-19
 - **`origin/main`:** `38da4fbd0c0a4d9d61eb1257ca3560ae3cc7df10` (PR #91). Re-verify live before acting.
@@ -1180,3 +1202,85 @@ acceptance in `test_tenant_alpha` proves the code path but not the Togs & Dogs c
 
 Gates are unchanged: `CP5_SAVED_PLAN_STATUS=NEVER_APPLY`; `W1_PRODUCTION_RELEASE_AUTHORIZED=NO`;
 `W3C2_UNTARGETED_APPLY_ACTIVATES_W1=YES`.
+
+---
+
+## 20. B1 functional acceptance closeout and B2 readiness (2026-12-16)
+
+### 20.1 Outcome
+
+Owner-approved closeout of B1 functional acceptance with documented exceptions. Pilot acceptance is
+BLOCKED; Ryan testing is paused; no rollback requested. Full results and requirements:
+[B1 closeout record](../release-notes/b1-functional-acceptance-closeout.md).
+
+| Classification | Steps |
+|---|---|
+| Passed | A1, A2, A3, A7, A8, A9, A10, A14, A15 (findings recorded) |
+| Passed through workaround | A4 (web approval; mobile approval blocked) |
+| Documented exception | A6 (completion passed; note not met; mandatory retest) |
+| Partial pass | A5 and A11 (backend replay not executed), A12, A13 |
+| Blocked | Mobile approval; pilot acceptance |
+| Not executed / unverified | Backend replay; note persistence; mobile customer views; full email headers; customer mailbox (privacy-deferred); staff assignment inbox placement |
+
+### 20.2 §19.3 matrix update (B1, `tog_and_dogs`, current release)
+
+Intake, quotes, approval (web), assignment, visit start/complete, cancellation request, deny and
+approve, notifications (provider delivery) and calendar sync/cleanup were each run once end to end in
+`tog_and_dogs` on web, Android and iPhone, with the exceptions and defects in §20.1 and §20.3. Meet &
+greet and payments were not in B1. The §19.3 table is kept as written on 2026-11-20.
+
+### 20.3 Active task board (P1 unless stated; no new trackers)
+
+| Item | Workstream | Owner | Gate |
+|---|---|---|---|
+| Mobile approval at quote-sent; mandatory retest | B4 / item 14 | AG | PR review; build owner-gated |
+| Completion note discoverability + mandatory retest (A6) | B4 / item 14 | AG | PR review; acceptance owner-run |
+| Accidental completion correction workflow (design first) | B4 / item 14 | Kiro design, AG UI | Owner decision; backend deploy gated |
+| False exact-visit warning (incl. after denial) | B4 / item 14 | AG | PR review |
+| iOS navigation and lifecycle failures; Android lifecycle validation | B4 (pilot blocker) | AG | PR review; emulator + device tests |
+| Bottom navigation safe-area across roles | B4 / item 19 | AG | PR review |
+| Mobile version/build visibility | B4 | AG | PR review |
+| Web quote save/send refresh; approval "Initializing"; Actions overlap; queue counts and terminology | B3 / item 17 | AG | PR review; web deploy gated |
+| Cross-platform capability matrix and operational parity | B3 item 17, B4 items 14/18/19 | Kiro matrix, AG implementation | Matrix before pilot acceptance |
+| Visit-level history, mixed outcomes, staff history, customer chronological order | B3 item 17, B4 items 14/18/19 | AG (likely backend dependency) | Backend deploy gated |
+| Pet name, visit window and payment labels on mobile | B4 / item 14 | AG | PR review |
+| N2 cancellation email content | Notifications | Owner to assign backend; Kiro release | Backend deploy gated |
+| Quote-available email; existing-customer booking admin email | Notifications | Owner to assign | Intake change W1/R7E-gated |
+| N1 staff assignment inbox placement | Notifications | Matthew (controlled mailbox) | — |
+| Cancellation denial email | Notifications | Matthew | Product decision |
+| C1 cancellation history and per-visit audit gaps | B4 items 18/19 | Kiro design | Owner decision |
+| B4-CAL-1 mobile calendar management; B4-CAL-2 verification timestamps | B4 | AG; Kiro for backend | B4-CAL-2 backend deploy separately gated |
+| Verifier claim-count fix; backend replay and recipient-privacy tests | Verification | Kiro | Replay needs owner approval |
+
+Deferred: full visual redesign / design system (P2); AI Daily Operations Briefing, backlog item 21
+(Draft PR #108, unchanged); other calendar items (P2).
+
+### 20.4 B2 readiness (Draft PR #106, review only)
+
+- **Identity:** head `8f2df751ec28de45b296ed9dcc5c02b0172bb6b1` (2 commits), base `main` `47d7046`
+  (0 behind), 19 files, CI 5/5 `SUCCESS` on that head, mergeable, Draft. Not modified by this review.
+- **Scope:** visit execution safeguards only: schedule-gated Start in business time
+  (`America/New_York`, DST-aware), late start allowed and recorded, Complete only after Start
+  (legacy single-visit included), completed/cancelled visits refused with 409 codes, conditional writes
+  with idempotent replay for concurrent Start/Complete, exact visit selection and role/tenant checks
+  unchanged, server-computed `execution` block read by web and Android (device timezone unused).
+- **Release shape:** backend change is in `admin_handler` plus a new common module; web and Android UI
+  follow. It does not touch the intake or job handlers, so it carries no W1/R7E or job-function
+  dependency. The shared backend ZIP means any backend release must be a targeted, owner-approved plan.
+  Android ships with the consolidated post-B4 build. Compatibility of the deployed 1.0.0 (5) app with a
+  B2 backend is not yet verified: that app can still offer Start early and Complete without Start on
+  legacy bookings; the server would refuse with a 409 and a message, but how the old app displays it is
+  untested.
+- **B1 findings needing a B2 change:** none required. B1 did show that a future-dated visit could be
+  started and completed (A6), which B2 prevents. Whether visits may be started or completed while a
+  cancellation decision is pending is an open owner decision (current behavior allows it).
+- **Corrections before merge:** the PR rewrites three §19.3 rows of this checkpoint without dated
+  history; rebase onto this docs change and convert them into a dated annotation consistent with §20.2.
+  Open decisions listed in the PR (whole-day rule for legacy/ANYTIME, late-start cutoff, later-date
+  start after a missed visit, booking wording while a visit is started) need owner answers or explicit
+  acceptance as-is.
+- **Acceptance strategy:** offline, deterministic test clock (`visit_execution.utc_now` seam) with
+  boundary cases already in the PR (window start/end, DST days, overnight crossing midnight, same-date
+  multiple visits, concurrency). Production acceptance, after an approved deploy: one controlled
+  synthetic same-day visit in its permitted window (refused before the window start, allowed inside it),
+  with no production bypass or clock override.

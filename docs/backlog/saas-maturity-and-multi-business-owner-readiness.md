@@ -87,6 +87,8 @@ and later findings remain separately gated. No additional tenant was created.
 | 18 | Mobile Dashboard exact destination filters | ⚠️ Five cards are pressable in source but counts/targets need refinement; D1 not in current builds | P3 |
 | 19 | Mobile bottom-navigation inset handling | ⚠️ Fixed tab height/padding does not derive from safe-area/system insets | P3 |
 
+**B1 update 2026-12-16 (Togs & Dogs functional acceptance):** items 14, 17, 18 and 19 carry the B1 findings and are **P1 for the pilot** (owner decision): 14 = mobile approval, completion note retest, completion correction, exact-visit warning, visit-level history and labels; 17 = web queue counts, pending-cancellation queue, terminology and workflow refresh defects; 18 = mobile destination filters and counts by visit state; 19 = bottom-navigation safe-area across roles. The table rows above are kept as written. Requirements: [B1 closeout](../release-notes/b1-functional-acceptance-closeout.md) §4; task board: [December 11 checkpoint §20](../project-continuity/december-11-delivery-checkpoint.md#20-b1-functional-acceptance-closeout-and-b2-readiness-2026-12-16).
+
 Recently completed: former item 20, the entitlement observability Decimal serialization defect, is **DEPLOYED / PRODUCTION ACCEPTANCE PASS / COMPLETE** as of 2026-09-02. It is no longer an active backlog risk.
 
 **Workflow & payment architecture audit (2026-10-07):** Live production-backed M3
