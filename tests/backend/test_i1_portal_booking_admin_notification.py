@@ -201,6 +201,25 @@ def test_disabled_preference_sends_nothing(service_env):
     service_env.client.send_email.assert_not_called()
 
 
+def test_claims_are_tenant_scoped_and_existing_event_cycles_are_unchanged():
+    a = svc._claim_keys('tenant-a', 'req-1', 'BOOKING_REQUESTED', 'booking:req-1', ADMIN)
+    b = svc._claim_keys('tenant-b', 'req-1', 'BOOKING_REQUESTED', 'booking:req-1', ADMIN)
+    assert a != b and a[0].startswith('NOTIFCLAIM#tenant-a#')
+    rec = _record(cancellation_request_id='cyc-1')
+    assert svc._notification_cycle_key('BOOKING_REQUESTED', rec) == 'booking:req-i1'
+    assert svc._notification_cycle_key('VISIT_CANCELLED', rec) == 'cancellation:cyc-1'
+    for other in ('REQUEST_RECEIVED', 'CUSTOMER_APPROVED', 'STAFF_ASSIGNED', 'VISIT_SCHEDULED'):
+        assert svc._notification_cycle_key(other, rec) is None
+
+
+def test_existing_event_recipients_are_unchanged(service_env):
+    from common.notifications.resolver import resolve_notification_recipients
+    cfg = svc.NotificationConfig()
+    assert resolve_notification_recipients('REQUEST_RECEIVED', _record(), None, cfg) == [ADMIN]
+    assert resolve_notification_recipients('CUSTOMER_APPROVED', _record(), None, cfg) == ['a@example.test']
+    assert resolve_notification_recipients('BOOKING_REQUESTED', _record(), None, cfg) == [ADMIN]
+
+
 # --- template --------------------------------------------------------------------------------
 
 def test_booking_template_is_admin_oriented_and_request_received_is_unchanged():
