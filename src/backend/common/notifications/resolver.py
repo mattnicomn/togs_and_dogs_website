@@ -52,6 +52,13 @@ def resolve_notification_recipients(event_type, record, previous_record=None, co
             recipients.append(config.ADMIN_EMAIL)
         else:
             logger.info(f"NOTIFICATION_SKIP_PREF: Admin notification disabled for {event_type}")
+
+    elif event_type == 'BOOKING_REQUESTED':
+        # I-1: admin only; never the client or staff.
+        if config and config.NOTIFY_ADMIN_ON_BOOKING_REQUESTED:
+            recipients.append(config.ADMIN_EMAIL)
+        else:
+            logger.info(f"NOTIFICATION_SKIP_PREF: Admin notification disabled for {event_type}")
             
     elif event_type == 'CUSTOMER_APPROVED':
         if config and config.NOTIFY_CLIENT_ON_APPROVAL:

@@ -13,6 +13,8 @@ class NotificationTemplates:
         
         if event_type == 'REQUEST_RECEIVED':
             return NotificationTemplates.request_received(friendly_context)
+        elif event_type == 'BOOKING_REQUESTED':
+            return NotificationTemplates.booking_requested(friendly_context)
         elif event_type == 'CUSTOMER_APPROVED':
             return NotificationTemplates.customer_approved(friendly_context)
         elif event_type == 'VISIT_SCHEDULED':
@@ -225,7 +227,20 @@ class NotificationTemplates:
         return subject, body_text, body_html
 
     @staticmethod
-    def request_received(ctx):
+    def booking_requested(ctx):
+        """I-1: admin notification when a signed-in client requests a visit from the portal."""
+        return NotificationTemplates.request_received(
+            ctx,
+            heading="New Visit Booking Request",
+            subject_prefix="New Booking Request",
+            text_heading="NEW VISIT BOOKING REQUEST",
+            intro="An existing client requested a visit from the client portal. It is awaiting review.",
+        )
+
+    @staticmethod
+    def request_received(ctx, heading="New Request Received", subject_prefix="New Request",
+                         text_heading="NEW REQUEST RECEIVED",
+                         intro="A new service request has been submitted and is awaiting review."):
         """Admin notification when a new request is submitted. Branded internal template."""
         safe = NotificationTemplates._safe
         client_name = safe(ctx.get('client_name'), 'Unknown Client') or 'Unknown Client'
@@ -248,9 +263,9 @@ class NotificationTemplates:
             contact_parts.append(f"Phone: {client_phone}")
         contact_line = "\n".join(contact_parts) if contact_parts else "No contact info available"
 
-        subject = f"New Request: {client_name} — {service_label}"
+        subject = f"{subject_prefix}: {client_name} — {service_label}"
         body_text = (
-            f"NEW REQUEST RECEIVED\n"
+            f"{text_heading}\n"
             f"{'=' * 40}\n\n"
             f"Client: {client_name}\n"
             f"{contact_line}\n\n"
@@ -298,11 +313,11 @@ class NotificationTemplates:
         <body style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #333; background-color: #f4f7f6; padding: 20px;">
             <div style="max-width: 600px; margin: auto; border: 1px solid #e0e0e0; background-color: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.05);">
                 <div style="text-align: center; margin-bottom: 30px;">
-                    <h1 style="color: #2c3e50; margin: 0; font-size: 24px; font-weight: bold;">New Request Received</h1>
+                    <h1 style="color: #2c3e50; margin: 0; font-size: 24px; font-weight: bold;">{heading}</h1>
                     <div style="width: 50px; height: 4px; background: #e67e22; margin: 15px auto; border-radius: 2px;"></div>
                 </div>
 
-                <p>A new service request has been submitted and is awaiting review.</p>
+                <p>{intro}</p>
 
                 <div style="background-color: #fef9f4; border-left: 4px solid #e67e22; padding: 20px; margin: 25px 0; border-radius: 0 8px 8px 0;">
                     <p style="margin: 0 0 12px 0; font-weight: bold; color: #2c3e50;">Client Information</p>

@@ -14,6 +14,8 @@ class NotificationConfig:
     
     # Flags for specific events
     NOTIFY_ADMIN_ON_REQUEST_RECEIVED = os.environ.get('NOTIFY_ADMIN_ON_REQUEST_RECEIVED', 'true').lower() == 'true'
+    # I-1: admin notice for a visit booking submitted by a signed-in client in the portal.
+    NOTIFY_ADMIN_ON_BOOKING_REQUESTED = os.environ.get('NOTIFY_ADMIN_ON_BOOKING_REQUESTED', 'true').lower() == 'true'
     NOTIFY_ADMIN_ON_CANCELLED = os.environ.get('NOTIFY_ADMIN_ON_CANCELLED', 'true').lower() == 'true'
     NOTIFY_ADMIN_ON_FAILED_DELIVERY = os.environ.get('NOTIFY_ADMIN_ON_FAILED_DELIVERY', 'true').lower() == 'true'
     NOTIFY_CLIENT_ON_APPROVAL = os.environ.get('NOTIFY_CLIENT_ON_APPROVAL', 'true').lower() == 'true'

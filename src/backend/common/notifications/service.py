@@ -199,6 +199,11 @@ def _notification_cycle_key(event_type, record):
         cycle = record.get('cancellation_request_id')
         if isinstance(cycle, str) and cycle.strip():
             return f"cancellation:{cycle.strip()}"
+    if event_type == 'BOOKING_REQUESTED':
+        # I-1: one admin notice per booking request (B1A per-recipient send claim).
+        request_id = record.get('request_id')
+        if isinstance(request_id, str) and request_id.strip():
+            return f"booking:{request_id.strip()}"
     return None
 
 
@@ -332,6 +337,9 @@ def _resolve_potential_recipients_with_reasons(event_type, record, config):
 
     if event_type == 'REQUEST_RECEIVED':
         add_pot(config.ADMIN_EMAIL, config.NOTIFY_ADMIN_ON_REQUEST_RECEIVED, "admin")
+
+    elif event_type == 'BOOKING_REQUESTED':
+        add_pot(config.ADMIN_EMAIL, config.NOTIFY_ADMIN_ON_BOOKING_REQUESTED, "admin")
         
     elif event_type == 'CUSTOMER_APPROVED':
         add_pot(get_client_email(record), config.NOTIFY_CLIENT_ON_APPROVAL, "client")
