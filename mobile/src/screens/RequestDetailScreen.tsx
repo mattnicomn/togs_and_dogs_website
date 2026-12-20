@@ -31,6 +31,7 @@ import {
   formatBookingWindow,
   formatPaymentDisplay,
 } from '../utils/bookingDisplay';
+import { evaluateQuoteStage } from '../utils/bookingWorkflow';
 
 type DetailActiveModal =
   | null
@@ -165,7 +166,14 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         const exactId = occurrence?.job_id || jobId;
         const exact = projectOccurrences(fresh).find(item => item.job_id === exactId && !item.actionBlocked);
         setOccurrence(exact || { job_id: '', request_id: fresh.request_id, actionBlocked: true, legacy: true });
-      } else setOccurrence(null);
+      } else if (occurrence?.job_id) {
+        // Keep an already-selected exact visit selected across refresh and background/resume
+        // so its in-memory completion-note draft stays visible and attached to the exact visit.
+        const exact = projectOccurrences(fresh).find(item => item.job_id === occurrence.job_id && !item.actionBlocked);
+        setOccurrence(exact || null);
+      } else {
+        setOccurrence(null);
+      }
       setVisitsLoaded(true);
     } catch (error: any) {
       if (mountedRef.current && sequence === requestSequenceRef.current) {
@@ -205,31 +213,81 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       const exactId = occurrence?.job_id || jobId;
       const exact = projectOccurrences(fresh).find(item => item.job_id === exactId && !item.actionBlocked);
       setOccurrence(exact || { job_id: '', request_id: fresh.request_id, actionBlocked: true, legacy: true });
-    } else setOccurrence(null);
+    } else if (occurrence?.job_id) {
+      const exact = projectOccurrences(fresh).find(item => item.job_id === occurrence.job_id && !item.actionBlocked);
+      setOccurrence(exact || null);
+    } else {
+      setOccurrence(null);
+    }
   };
 
   const handleApprove = async () => {
     if (mutationLockRef.current) return;
     mutationLockRef.current = true;
+    const sequence = ++requestSequenceRef.current;
     setMutationError(null);
+    setRefreshError(null);
     setIsMutating(true);
     try {
       await reviewRequest(request.request_id, request.client_id, 'APPROVED');
       if (!mountedRef.current) return;
       setActiveModal(null);
-      const updated = {
+      setRequiresMeetGreetVerification(false);
+      let nextRecord: any = {
         ...request,
         status: 'APPROVED',
       };
-      setRequest(updated);
+      try {
+        const fresh = await getAdminRequest(request.request_id, request.client_id);
+        if (
+          mountedRef.current &&
+          sequence === requestSequenceRef.current &&
+          fresh &&
+          fresh.request_id === request.request_id &&
+          fresh.client_id === request.client_id
+        ) {
+          nextRecord = fresh;
+          if (Array.isArray(fresh.job_completion_summary?.jobs)) {
+            setVisitsLoaded(true);
+          }
+        }
+      } catch {
+        if (mountedRef.current && sequence === requestSequenceRef.current) {
+          setRefreshError(
+            'Booking approved, but the latest visit details could not be refreshed automatically. Tap Refresh booking before assigning staff.'
+          );
+        }
+      }
+      if (mountedRef.current && sequence === requestSequenceRef.current) {
+        setRequest(nextRecord);
+      }
     } catch (error: any) {
       if (!mountedRef.current) return;
       setActiveModal(null);
       const msg = error.message || '';
-      if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
+      if (error?.status === 401 || msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('expired')) {
         await logout();
       } else {
-        if (msg.includes('Meet & Greet must be marked completed')) setRequiresMeetGreetVerification(true);
+        if (error?.code === 'APPROVAL_BLOCKED_MEET_GREET' || msg.includes('Meet & Greet must be marked completed')) {
+          setRequiresMeetGreetVerification(true);
+        }
+        // Reconcile against authoritative server state on stale/conflict refusals without retrying
+        if (error?.status === 409 || error?.status === 400) {
+          try {
+            const fresh = await getAdminRequest(request.request_id, request.client_id);
+            if (
+              mountedRef.current &&
+              sequence === requestSequenceRef.current &&
+              fresh &&
+              fresh.request_id === request.request_id &&
+              fresh.client_id === request.client_id
+            ) {
+              setRequest(fresh);
+            }
+          } catch {
+            // Preserve the backend refusal message below
+          }
+        }
         setMutationError(msg || 'An error occurred during approval.');
       }
     } finally {
@@ -397,27 +455,69 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     try {
       const exactJobId = resolution.jobId;
       const submittedNoteKey = visitNoteKey(exactJobId);
-      await completeJob(exactJobId, request.request_id, (visitNoteDrafts[submittedNoteKey] || '').trim());
+      const submittedNote = (visitNoteDrafts[submittedNoteKey] || '').trim();
+      await completeJob(exactJobId, request.request_id, submittedNote);
       if (!mountedRef.current || sequence !== requestSequenceRef.current) return;
       setVisitNoteDrafts(previous => { const next = { ...previous }; delete next[submittedNoteKey]; return next; });
+      const completedAtIso = new Date().toISOString();
       const completedJobs = request.completed_job_ids ? [...request.completed_job_ids] : [];
       if (!completedJobs.includes(exactJobId)) {
         completedJobs.push(exactJobId);
       }
-      const updated = {
+      const existingJobs = projectOccurrences(request);
+      const hasExistingJob = existingJobs.some(item => item.job_id === exactJobId);
+      const confirmedOcc = {
+        ...(occurrence || {}),
+        job_id: exactJobId,
+        request_id: request.request_id,
+        status: 'COMPLETED',
+        completed_at: completedAtIso,
+        ...(submittedNote ? { visit_notes: submittedNote } : {}),
+      };
+      const updatedJobs = hasExistingJob
+        ? existingJobs.map(item => (item.job_id === exactJobId ? { ...item, ...confirmedOcc } : item))
+        : [...existingJobs, confirmedOcc];
+      const updated: any = {
         ...request,
         completed_job_ids: completedJobs,
+        job_completion_summary: {
+          ...(request.job_completion_summary || {}),
+          jobs: updatedJobs,
+        },
       };
-      const allJobIds = request.job_ids || [request.job_id];
-      const allDone = allJobIds.every((id: string) => completedJobs.includes(id));
+      const allJobIds = (request.job_ids && request.job_ids.length > 0 ? request.job_ids : [request.job_id]).filter(Boolean);
+      const allDone = allJobIds.length > 0 && allJobIds.every((id: string) => completedJobs.includes(id));
       if (allDone) {
         updated.status = 'COMPLETED';
       }
-      setRequest(updated);
-      setOccurrence({ ...(occurrence || {}), status: 'COMPLETED', completed_at: new Date().toISOString() });
+      let authoritativeAfterComplete = updated;
+      if (!initialOccurrence && !jobId) {
+        try {
+          const fresh = await getAdminRequest(request.request_id, request.client_id);
+          if (
+            mountedRef.current &&
+            sequence === requestSequenceRef.current &&
+            fresh &&
+            fresh.request_id === request.request_id &&
+            fresh.client_id === request.client_id
+          ) {
+            authoritativeAfterComplete = fresh;
+            setVisitsLoaded(true);
+          }
+        } catch {
+          // Local confirmed occurrence already reflects the saved completion and note
+        }
+      }
+      if (!mountedRef.current || sequence !== requestSequenceRef.current) return;
+      setRequest(authoritativeAfterComplete);
+      const refreshedOcc = projectOccurrences(authoritativeAfterComplete).find(item => item.job_id === exactJobId && !item.actionBlocked);
+      setOccurrence(refreshedOcc || confirmedOcc);
+      const shouldReturnToSchedule = Boolean(initialOccurrence || jobId);
       const finishAfterDismiss = () => {
         Alert.alert('Success', 'Visit marked as completed ✓');
-        safeNavigateBack(navigation, role);
+        if (shouldReturnToSchedule) {
+          safeNavigateBack(navigation, role);
+        }
       };
       if (Platform.OS === 'ios') {
         pendingAfterCompleteDismissRef.current = finishAfterDismiss;
@@ -525,8 +625,10 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   // `role !== 'staff'`: the runtime role domain also includes 'client', 'unknown',
   // and null (during bootstrap), for which a negative gate would fail open.
   const canManage = canReviewBooking(role);
-  const canApprove = canManage && canOfferApproval(request.status);
-  const nextStep = canManage ? bookingNextStep(request.status) : null;
+  const quoteStage = evaluateQuoteStage(request);
+  const canApprove = canManage && canOfferApproval(request);
+  const canVerifyMeetGreet = canManage && (isMeetGreetPending || (canApprove && requiresMeetGreetVerification));
+  const nextStep = canManage ? bookingNextStep(request) : null;
   const canReadVisits = canManage || role === 'staff';
   // S1-VISIT-RBAC-A1: visit execution (Start, Complete, visit notes) is offered to an
   // explicit allowlist: owner, admin and staff. Client, unknown, empty and null roles
@@ -535,8 +637,52 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   // owner/admin act without being the assigned worker.
   const canExecuteVisits = role === 'owner' || role === 'admin' || role === 'staff';
   const parentVisitView = !initialOccurrence && !jobId;
-  const visits = visitsLoaded ? projectOccurrences(request) : [];
-  const showFooter = (canManage && (canApprove || isPending || isMeetGreetPending || isApproved || isAssigned)) || (canExecuteVisits && isAssigned);
+  const hasAuthoritativeVisits = Array.isArray(request.job_completion_summary?.jobs) && request.job_completion_summary.jobs.length > 0;
+  const visits = visitsLoaded || hasAuthoritativeVisits ? projectOccurrences(request) : [];
+  const canShowVisitsCard =
+    canReadVisits &&
+    (request.status === 'ASSIGNED' ||
+      isApproved ||
+      visitsLoaded ||
+      hasAuthoritativeVisits ||
+      ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'CANCELLATION_REQUESTED', 'SCHEDULED', 'JOB_CREATED'].includes(request.status));
+  const persistedVisitNotes = canReadVisits
+    ? (() => {
+        const fromJobs = (Array.isArray(request.job_completion_summary?.jobs) ? projectOccurrences(request) : [])
+          .filter((item) => typeof item.visit_notes === 'string' && item.visit_notes.trim().length > 0)
+          .map((item, idx) => ({
+            key: item.job_id || `occ-${idx}`,
+            label: `${item.occurrence_date || 'Date unavailable'} · ${formatBookingWindow(request, item)}`,
+            note: item.visit_notes!.trim(),
+            completedAt: item.completed_at,
+            completedBy: item.completed_by,
+          }));
+        if (fromJobs.length > 0) return fromJobs;
+        if (occurrence?.visit_notes && typeof occurrence.visit_notes === 'string' && occurrence.visit_notes.trim()) {
+          return [{
+            key: occurrence.job_id || 'routed-occ',
+            label: `${occurrence.occurrence_date || selectedDate || 'Selected visit'} · ${formatBookingWindow(request, occurrence)}`,
+            note: occurrence.visit_notes.trim(),
+            completedAt: occurrence.completed_at,
+            completedBy: occurrence.completed_by,
+          }];
+        }
+        if (typeof request.visit_notes === 'string' && request.visit_notes.trim()) {
+          return [{
+            key: 'legacy-parent-note',
+            label: formatDateRange(request.selected_dates),
+            note: request.visit_notes.trim(),
+            completedAt: request.completed_at,
+            completedBy: request.completed_by,
+          }];
+        }
+        return [];
+      })()
+    : [];
+  const selectedVisitContextLabel = `${formatBookingPetDisplay(request)} · ${
+    occurrence?.occurrence_date || selectedDate || (request.selected_dates?.length === 1 ? request.selected_dates[0] : 'Select an exact visit')
+  } · ${formatBookingWindow(request, occurrence)}`;
+  const showFooter = (canManage && (canApprove || isPending || canVerifyMeetGreet || isApproved || isAssigned)) || (canExecuteVisits && isAssigned);
 
   const confirmModalProps = (() => {
     switch (activeModal) {
@@ -602,7 +748,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               </TouchableOpacity>
             </View>
           )}
-          {canReadVisits && (request.status === 'ASSIGNED' || isApproved || visitsLoaded) && (
+          {canShowVisitsCard && (
             <View style={styles.card}>
               <Text style={styles.sectionHeader}>Visits in this booking</Text>
               <Text>Select an exact visit before starting or completing it. Owners, admins and the assigned staff member can start and complete visits; Change Staff changes assignment, not visit progress.</Text>
@@ -613,13 +759,45 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               {parentVisitView && visits.map((item, index) => {
                 const resolution = resolveActionJobId(request, item);
                 const blocked = !resolution.jobId || Boolean(item.actionBlocked);
-                return <TouchableOpacity key={item.job_id || 'blocked-' + index} accessibilityRole="button" disabled={blocked || isRefreshing || isMutating}
-                  onPress={() => { setOccurrence(item); setMutationError(null); }}>
-                  <Text>{`Visit ${index + 1}: ${item.occurrence_date || 'Date unavailable'} · ${formatBookingWindow(request, item)} · ${item.status}`}</Text>
-                  {blocked && <Text>Refresh required: exact visit identity unavailable.</Text>}
-                </TouchableOpacity>;
+                return (
+                  <View key={item.job_id || 'blocked-' + index} style={{ marginTop: 6 }}>
+                    <TouchableOpacity accessibilityRole="button" disabled={blocked || isRefreshing || isMutating}
+                      onPress={() => { setOccurrence(item); setMutationError(null); }}>
+                      <Text>{`Visit ${index + 1}: ${item.occurrence_date || 'Date unavailable'} · ${formatBookingWindow(request, item)} · ${item.status}`}</Text>
+                      {blocked && <Text>Refresh required: exact visit identity unavailable.</Text>}
+                    </TouchableOpacity>
+                    {item.visit_notes ? (
+                      <Text style={styles.datesSubText}>{`Saved completion note: ${item.visit_notes}`}</Text>
+                    ) : null}
+                  </View>
+                );
               })}
               {occurrence && <Text>Selected visit: {occurrence.occurrence_date || 'Date unavailable'} · {formatBookingWindow(request, occurrence)} · {occurrence.status}</Text>}
+            </View>
+          )}
+          {/* Discoverable Completion Note Input directly in the visit execution area */}
+          {isAssigned && canExecuteVisits && (
+            <View style={styles.card}>
+              <Text style={styles.sectionHeader}>Completion Note (optional)</Text>
+              <Text style={styles.datesSubText}>{selectedVisitContextLabel}</Text>
+              <Text>
+                {hasExactJob
+                  ? 'Enter observations for this exact visit before tapping Complete Visit. Unsaved text stays with this visit across modal checks, temporary backgrounding, and recoverable errors.'
+                  : 'Unsaved notes stay with this visit while this screen is open. Select an exact visit before writing.'}
+              </Text>
+              <TextInput
+                style={styles.notesInput}
+                placeholder="How did the visit go? Any observations..."
+                placeholderTextColor={COLORS.textMuted}
+                multiline={true}
+                numberOfLines={4}
+                maxLength={500}
+                editable={hasExactJob && !isMutating && !isRefreshing}
+                value={visitNotes}
+                onChangeText={setVisitNotes}
+                accessibilityLabel="Visit completion note (optional)"
+              />
+              <Text style={styles.charCounter}>{visitNotes.length}/500 characters</Text>
             </View>
           )}
           {refreshError && <Text accessibilityRole="alert" style={styles.errorText}>{refreshError}</Text>}
@@ -645,6 +823,24 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             </View>
             
             <View style={styles.divider} />
+            {canManage && quoteStage.label && (
+              <View style={styles.metaRow}>
+                <Text style={styles.metaLabel}>Quote Stage</Text>
+                <Text
+                  testID="detail-quote-stage-label"
+                  style={[
+                    styles.metaValue,
+                    quoteStage.isCurrentAccepted
+                      ? { color: COLORS.success }
+                      : quoteStage.stage === 'QUOTE_DECLINED'
+                        ? { color: COLORS.danger }
+                        : { color: COLORS.primary },
+                  ]}
+                >
+                  {quoteStage.label}
+                </Text>
+              </View>
+            )}
             
             <View style={styles.detailGrid}>
               <View style={styles.detailCol}>
@@ -757,16 +953,21 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             onSessionExpired={logout}
           />
 
-          {/* Visit Notes (Read-only if present) */}
-          {request.visit_notes && (
+          {/* Saved Completion Notes (Read-only, authorized owner/admin/staff only) */}
+          {canReadVisits && persistedVisitNotes.length > 0 && (
             <View style={styles.card}>
-              <Text style={styles.sectionHeader}>Visit Notes</Text>
-              <Text style={styles.instructionText}>{request.visit_notes}</Text>
-              {request.completed_at && (
-                <Text style={styles.datesSubText}>
-                  Completed on {request.completed_at.split('T')[0]} by {request.completed_by}
-                </Text>
-              )}
+              <Text style={styles.sectionHeader}>Saved Completion Notes</Text>
+              {persistedVisitNotes.map((entry) => (
+                <View key={entry.key} style={styles.noteSection}>
+                  <Text style={styles.noteLabel}>{entry.label}</Text>
+                  <Text style={styles.instructionText}>{entry.note}</Text>
+                  {entry.completedAt && (
+                    <Text style={styles.datesSubText}>
+                      Completed on {entry.completedAt.split('T')[0]}{entry.completedBy ? ` by ${entry.completedBy}` : ''}
+                    </Text>
+                  )}
+                </View>
+              ))}
             </View>
           )}
 
@@ -894,26 +1095,6 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             </View>
           )}
 
-          {/* Optional Visit Notes Input (ASSIGNED visit; same owner/admin/staff allowlist as Start/Complete) */}
-          {isAssigned && canExecuteVisits && (
-            <View style={styles.card}>
-              <Text style={styles.sectionHeader}>Visit Notes (optional)</Text>
-              <Text>Unsaved notes stay with this visit while this screen is open. Select an exact visit before writing.</Text>
-              <TextInput
-                style={styles.notesInput}
-                placeholder="How did the visit go? Any observations..."
-                placeholderTextColor={COLORS.textMuted}
-                multiline={true}
-                numberOfLines={4}
-                maxLength={500}
-                editable={hasExactJob && !isMutating && !isRefreshing}
-                value={visitNotes}
-                onChangeText={setVisitNotes}
-              />
-              <Text style={styles.charCounter}>{visitNotes.length}/500 characters</Text>
-            </View>
-          )}
-
           {/* Optional Decline Reason Input for Owner/Admin (only when status is PENDING_REVIEW) */}
           {isPending && canManage && (
             <View style={styles.card}>
@@ -973,7 +1154,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               </TouchableOpacity>
             )}
 
-            {isMeetGreetPending && canManage && (
+            {canVerifyMeetGreet && (
               <TouchableOpacity
                 style={styles.verifyMgBtn}
                 onPress={() => setActiveModal('verifyMg')}
@@ -1043,7 +1224,26 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         }}
         onDismiss={handleConfirmModalDismiss}
         isLoading={isMutating}
-      />
+      >
+        {activeModal === 'complete' && hasExactJob ? (
+          <View>
+            <Text style={styles.noteLabel}>Completion Note (optional)</Text>
+            <TextInput
+              style={styles.notesInput}
+              placeholder="Add an optional completion note for this visit..."
+              placeholderTextColor={COLORS.textMuted}
+              multiline={true}
+              numberOfLines={3}
+              maxLength={500}
+              editable={!isMutating}
+              value={visitNotes}
+              onChangeText={setVisitNotes}
+              accessibilityLabel="Modal completion note (optional)"
+            />
+            <Text style={styles.charCounter}>{visitNotes.length}/500 characters</Text>
+          </View>
+        ) : null}
+      </ConfirmationModal>
 
       <StaffPickerSheet
         visible={activeModal === 'staffPicker'}

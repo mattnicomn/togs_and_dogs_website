@@ -31,8 +31,8 @@ describe('booking copy with legacy/missing fields', () => {
   });
   it('leaves every other status copy unchanged', () => {
     const expected: Record<string, string | null> = {
-      QUOTE_SENT: 'Quote sent: check the latest client response in web quote details. This booking status alone does not prove acceptance. Do not approve or assign until the applicable confirmation requirements are satisfied.',
-      QUOTED: 'Quote sent: check the latest client response in web quote details. This booking status alone does not prove acceptance. Do not approve or assign until the applicable confirmation requirements are satisfied.',
+      QUOTE_SENT: 'Quote sent: check the latest client response in the Quote section below. This booking status alone does not prove acceptance. Do not approve or assign until the applicable confirmation requirements are satisfied.',
+      QUOTED: 'Quote sent: check the latest client response in the Quote section below. This booking status alone does not prove acceptance. Do not approve or assign until the applicable confirmation requirements are satisfied.',
       PENDING_REVIEW: 'Review the booking before approving or declining. Meet & Greet and quote prerequisites still apply.',
       MEET_GREET_REQUIRED: 'After the Meet & Greet has actually taken place, verify it here. Approval is a separate step.',
       MG_SCHEDULED: 'After the Meet & Greet has actually taken place, verify it here. Approval is a separate step.',

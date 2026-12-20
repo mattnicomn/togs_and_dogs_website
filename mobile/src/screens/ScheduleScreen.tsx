@@ -291,6 +291,12 @@ export const ScheduleScreen = () => {
                 {getPaymentPresentation(item).label}
               </Text>
             </View>
+            {item.occurrence.visit_notes ? (
+              <View style={styles.detailRow}>
+                <Text style={styles.detailLabel}>Note:</Text>
+                <Text style={styles.detailValue}>{item.occurrence.visit_notes}</Text>
+              </View>
+            ) : null}
           </View>
         </View>
       </TouchableOpacity>

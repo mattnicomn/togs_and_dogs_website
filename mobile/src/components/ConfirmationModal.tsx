@@ -1,5 +1,14 @@
 import React from 'react';
-import { StyleSheet, View, Text, Modal, TouchableOpacity, ActivityIndicator } from 'react-native';
+import {
+  StyleSheet,
+  View,
+  Text,
+  Modal,
+  TouchableOpacity,
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
+} from 'react-native';
 import { COLORS } from '../theme/colors';
 
 interface ConfirmationModalProps {
@@ -10,6 +19,7 @@ interface ConfirmationModalProps {
   onCancel: () => void;
   onDismiss?: () => void;
   isLoading: boolean;
+  children?: React.ReactNode;
 }
 
 export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
@@ -20,6 +30,7 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
   onCancel,
   onDismiss,
   isLoading,
+  children,
 }) => {
   return (
     <Modal
@@ -29,10 +40,14 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
       onDismiss={onDismiss}
       onRequestClose={isLoading ? () => {} : onCancel}
     >
-      <View style={styles.overlay}>
+      <KeyboardAvoidingView
+        style={styles.overlay}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
         <View style={styles.modalCard}>
           <Text style={styles.title}>{title}</Text>
           <Text style={styles.message}>{message}</Text>
+          {children ? <View style={styles.childrenContainer}>{children}</View> : null}
           
           <View style={styles.actionRow}>
             <TouchableOpacity
@@ -58,7 +73,7 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({
             </TouchableOpacity>
           </View>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 };
@@ -95,10 +110,14 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: COLORS.textMuted,
     lineHeight: 20,
-    marginBottom: 24,
+    marginBottom: 16,
     fontWeight: '500',
   },
+  childrenContainer: {
+    marginBottom: 16,
+  },
   actionRow: {
+    marginTop: 8,
     flexDirection: 'row',
     justifyContent: 'flex-end',
     gap: 12,
