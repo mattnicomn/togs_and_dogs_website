@@ -5,23 +5,33 @@ Used by the direct status paths that previously cascaded to visits one write at 
 * admin bulk ``CANCELLED`` and review-handler ``CANCELLED`` (direct cancellation), and
 * "Back to Approved" (``ASSIGNED -> APPROVED``) from either path (visit reset).
 
-``plan_transition`` reads the booking's linked visits (``common.visit_links``) with strongly
-consistent reads and refuses, before anything is written, when a visit is in progress, any
-linked visit is missing, unreadable or has an unverifiable tenant tag or status, the booking
-has no verifiable owner, or the transaction would exceed DynamoDB limits.
+``plan_transition`` re-reads the booking with a strongly consistent read (the caller's copy may
+be a stale eventually consistent read) and reads its linked visits (``common.visit_links``) the
+same way. It refuses, before anything is written, when a visit is in progress, any linked visit
+is missing, unreadable or has an unverifiable tenant tag or status, the booking has no
+verifiable owner, or the transaction would exceed DynamoDB limits.
 
 ``commit_transition`` then writes the booking and every eligible visit in ONE
 ``TransactWriteItems`` call. Each operand re-checks, inside the transaction, what the plan
-observed: the booking's status, tenant tag and visit links; each visit's status, tenant tag,
-and that it is still not started and not completed. If any condition fails, nothing is
-written. A required booking transition is never split into several transactions.
+observed: the booking's status, tenant tag, visit links and assigned staff identity; each visit's
+status, tenant tag, assigned staff identity, and that it is still not started and not
+completed. If any condition fails, nothing is written. A required booking transition is never
+split into several transactions.
 
 Completed visits and confirmed other-tenant records are never written. Only ``Update``
 operands are used, so the transaction needs ``dynamodb:UpdateItem`` only (no
 ``dynamodb:ConditionCheckItem``).
 
-External effects (calendar cleanup, notifications) run only after a successful commit and
-stay separately fallible; callers report them, never roll the booking back.
+Assignment contract (authoritative, from the review handler's "rollback" rule): a reset clears
+the booking's and every reset visit's staff identity and display labels
+(``ASSIGNMENT_ATTRS``). Completed visits keep their staff history.
+
+External effects (calendar cleanup, notifications) run only after a successful commit and stay
+separately fallible; callers report them, never roll the booking back. A direct cancellation
+stores its own ``direct_cancellation_id`` (notification claim key) and the staff identity that was
+committed, so a recovery re-run (``recover_direct_cancellation``) can finish calendar cleanup and
+an unsent notice without a second business action and without a duplicate notice (per-recipient
+claims in the notification service).
 """
 import json
 import uuid
@@ -46,6 +56,7 @@ CODE_STATE_CHANGED = 'BOOKING_STATE_CHANGED'
 CODE_CANCELLATION_PENDING = 'BOOKING_CANCELLATION_PENDING'
 CODE_ALREADY_CANCELLED = 'BOOKING_ALREADY_CANCELLED'
 CODE_COMMIT_FAILED = 'BOOKING_TRANSITION_FAILED'
+CODE_ALREADY_APPROVED = 'BOOKING_ALREADY_APPROVED'
 
 MESSAGES = {
     CODE_IN_PROGRESS: "A visit for this booking is in progress. Complete it before changing the booking.",
@@ -58,7 +69,13 @@ MESSAGES = {
                                "decision instead.",
     CODE_ALREADY_CANCELLED: "This booking is already cancelled. Nothing was changed.",
     CODE_COMMIT_FAILED: "This booking could not be changed, so nothing was changed. Try again.",
+    CODE_ALREADY_APPROVED: "This booking is already approved. Nothing was changed.",
 }
+
+# Staff identity and display labels written by assignment (parent and visit records).
+ASSIGNMENT_ATTRS = ('worker_id', 'worker_name', 'assigned_at', 'assigned_to_email', 'assigned_to_name')
+# Identity attributes pinned inside the transaction (the notice recipient is resolved from them).
+_PINNED_STAFF_ATTRS = (('worker_id', '#wid', ':wid'), ('assigned_to_email', '#ate', ':ate'))
 
 _ABSENT = object()
 _CANCELLABLE_FROM = frozenset({'JOB_CREATED', 'APPROVED', 'ASSIGNED'})
@@ -109,19 +126,39 @@ def _pin(condition_parts, names, values, attr, name_key, value_key, observed):
         values[value_key] = observed
 
 
-def plan_transition(table, parent, request_id, client_id, kind):
-    """Read and classify the booking's visits. Raises TransitionRefused before any write.
+def _strong_read(table, pk, sk):
+    resp = table.get_item(Key={'PK': pk, 'SK': sk}, ConsistentRead=True)
+    item = resp.get('Item') if isinstance(resp, dict) else None
+    return item if isinstance(item, dict) and item else None
 
-    Returns a plan dict: ``updates`` (visit ids to write), ``preserved`` (completed),
-    ``unchanged`` (already in the target or terminal state), ``foreign`` (confirmed other
-    tenant, never touched) and the observed snapshots used for transactional conditions.
+
+def plan_transition(table, parent, request_id, client_id, kind):
+    """Read and classify the booking and its visits. Raises TransitionRefused before any write.
+
+    ``parent`` is the caller's (possibly stale) copy. The booking is re-read with a strongly
+    consistent read, which becomes the authoritative snapshot (``plan["parent"]``); a caller copy
+    that disagrees on status or tenant is refused as changed, and a booking that is already
+    ``CANCELLED`` raises CODE_ALREADY_CANCELLED so callers can run the repeat/recovery path.
     """
     if kind not in (CANCEL, RESET):
         raise ValueError(kind)
     if not isinstance(parent, dict) or not parent:
         raise TransitionRefused(CODE_STATE_UNKNOWN)
-    if parent.get('status') == 'CANCELLATION_REQUESTED':
+    try:
+        fresh = _strong_read(table, f"REQ#{request_id}", f"CLIENT#{client_id}")
+    except Exception as read_err:
+        print(f"WARNING: [BookingTransition] booking unreadable: {type(read_err).__name__}")
+        raise TransitionRefused(CODE_STATE_UNKNOWN)
+    if fresh is None:
+        raise TransitionRefused(CODE_STATE_UNKNOWN)
+    if fresh.get('status') == 'CANCELLATION_REQUESTED':
         raise TransitionRefused(CODE_CANCELLATION_PENDING)
+    if kind == CANCEL and fresh.get('status') == 'CANCELLED':
+        raise TransitionRefused(CODE_ALREADY_CANCELLED)
+    if (fresh.get('status') != parent.get('status')
+            or fresh.get('company_id', _ABSENT) != parent.get('company_id', _ABSENT)):
+        raise TransitionRefused(CODE_STATE_CHANGED)
+    parent = fresh
     owner = effective_record_company(parent)
     if owner is None:
         raise TransitionRefused(CODE_STATE_UNKNOWN)
@@ -134,13 +171,11 @@ def plan_transition(table, parent, request_id, client_id, kind):
             "foreign": []}
     for jid in ids:
         try:
-            resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"},
-                                  ConsistentRead=True)
+            job = _strong_read(table, f"JOB#{jid}", f"REQ#{request_id}")
         except Exception as read_err:
             print(f"WARNING: [BookingTransition] visit unreadable: {type(read_err).__name__}")
             raise TransitionRefused(CODE_STATE_UNKNOWN)
-        job = resp.get('Item') if isinstance(resp, dict) else None
-        if not isinstance(job, dict) or not job:
+        if job is None:
             raise TransitionRefused(CODE_STATE_UNKNOWN)
         job_owner = effective_record_company(job)
         if job_owner is None:
@@ -204,6 +239,8 @@ def build_transaction(table_name, plan, parent_set, parent_remove, audit_entry, 
     _pin(cond, names, values, 'company_id', '#cid', ':cid', parent.get('company_id', _ABSENT))
     _pin(cond, names, values, 'job_ids', '#jids', ':jids', parent.get('job_ids', _ABSENT))
     _pin(cond, names, values, 'job_id', '#jid', ':jid', parent.get('job_id', _ABSENT))
+    for attr, nk, vk in _PINNED_STAFF_ATTRS:
+        _pin(cond, names, values, attr, nk, vk, parent.get(attr, _ABSENT))
     items = [{"Update": {
         "TableName": table_name,
         "Key": {'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"},
@@ -221,11 +258,17 @@ def build_transaction(table_name, plan, parent_set, parent_remove, audit_entry, 
                    ":nul": "NULL", ":blank": ""}
         jexpr = "SET #stat = :s, updated_at = :now, updated_by = :ub"
         if plan["kind"] == RESET:
-            jexpr += " REMOVE worker_id, worker_name"
+            removes = []
+            for i, attr in enumerate(ASSIGNMENT_ATTRS):
+                jnames[f"#r{i}"] = attr
+                removes.append(f"#r{i}")
+            jexpr += " REMOVE " + ", ".join(removes)
         jcond = ["attribute_exists(PK)", "#stat = :obs",
                  "(attribute_not_exists(#sat) OR attribute_type(#sat, :nul) OR #sat = :blank)",
                  "(attribute_not_exists(#cat) OR attribute_type(#cat, :nul) OR #cat = :blank)"]
         _pin(jcond, jnames, jvalues, 'company_id', '#cid', ':cid', job.get('company_id', _ABSENT))
+        for attr, nk, vk in _PINNED_STAFF_ATTRS:
+            _pin(jcond, jnames, jvalues, attr, nk, vk, job.get(attr, _ABSENT))
         items.append({"Update": {
             "TableName": table_name,
             "Key": {'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"},
@@ -275,27 +318,51 @@ def transition_kind(current_status, new_status):
     return None
 
 
+def committed_parent(plan):
+    """The booking as it is after the transaction (the snapshot the follow-ups must use)."""
+    parent = dict(plan["parent"])
+    if plan["kind"] == RESET:
+        for attr in ASSIGNMENT_ATTRS:
+            parent.pop(attr, None)
+        parent['status'] = 'APPROVED'
+    else:
+        parent['status'] = 'CANCELLED'
+    return parent
+
+
 def prepare(table, parent, request_id, client_id, kind, new_status, actor, now, audit_entry,
-            remove_parent_worker=False):
+            remove_parent_worker=True):
     """Plan and build one booking transition. Raises TransitionRefused before any write.
 
     Returns ``(items, plan, direct_cancellation_id)``; the id is None for a RESET.
+    ``remove_parent_worker`` is kept for caller compatibility: a reset always clears the
+    booking's staff identity (the authoritative assignment contract).
     """
     plan = plan_transition(table, parent, request_id, client_id, kind)
     parent_set = {'status': new_status, 'updated_at': now, 'updated_by': actor}
     direct_id = None
+    remove = []
     if kind == CANCEL:
         direct_id = new_direct_cancellation_id()
         parent_set['direct_cancellation_id'] = direct_id
-    remove = ['worker_id'] if (kind == RESET and remove_parent_worker) else []
+        committed_worker = plan["parent"].get('worker_id')
+        if isinstance(committed_worker, str) and committed_worker:
+            # The staff identity this cancellation was committed against (recovery notices).
+            parent_set['direct_cancellation_worker_id'] = committed_worker
+    else:
+        remove = [a for a in ASSIGNMENT_ATTRS if a in plan["parent"]]
     items = build_transaction(table.name, plan, parent_set, remove, audit_entry, actor, now)
     return items, plan, direct_id
 
 
-def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, notify):
+def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, notify, recovery=False):
     """After a committed direct cancellation (or a recovery re-run): calendar cleanup with the
     cancellation decision's rules, then at most one VISIT_CANCELLED per recipient for this
-    direct cancellation (``notify`` None skips the notice, e.g. on recovery).
+    direct cancellation (``notify`` None skips the notice).
+
+    The notice is keyed by ``direct-<id>``, so the notification service's per-recipient claims
+    make a recovery re-run send only what was never delivered. In recovery the staff recipient is
+    the identity committed with the cancellation, never whoever is assigned now.
 
     Every step is separately fallible; failures are recorded as safe follow-up codes on the
     booking and returned, never rolled back. Returns the list of safe warning entries.
@@ -318,6 +385,14 @@ def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, n
     if notify is not None and direct_id:
         record = dict(parent_snapshot)
         record['status'] = 'CANCELLED'
+        if recovery:
+            stored = parent_snapshot.get('direct_cancellation_worker_id')
+            record.pop('assigned_to_email', None)
+            record.pop('assigned_to_name', None)
+            if isinstance(stored, str) and stored:
+                record['worker_id'] = stored
+            else:
+                record.pop('worker_id', None)
         # The notification claim key: one notice per recipient per direct cancellation.
         record['cancellation_request_id'] = f"direct-{direct_id}"
         try:
@@ -327,3 +402,24 @@ def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, n
         except Exception as ex:
             note_failure("NOTIFICATION", "NOTIFICATION_FAILED", ex)
     return warnings
+
+
+def recover_direct_cancellation(table, parent_hint, request_id, client_id, notify):
+    """Repeat of an already-applied direct cancellation: no booking write, no audit entry, no
+    new cancellation identity. Re-runs the idempotent calendar cleanup and, for a direct
+    cancellation, the claim-keyed notice so an interrupted follow-up completes without another
+    business action. Returns the warnings list, or None when the booking is not (or no longer)
+    a cancelled booking of the same tenant, so the caller must not treat it as a repeat.
+    """
+    try:
+        fresh = _strong_read(table, f"REQ#{request_id}", f"CLIENT#{client_id}")
+    except Exception as read_err:
+        print(f"WARNING: [BookingTransition] recovery read failed: {type(read_err).__name__}")
+        return None
+    if fresh is None or fresh.get('status') != 'CANCELLED':
+        return None
+    if effective_record_company(fresh) != effective_record_company(parent_hint):
+        return None
+    direct_id = fresh.get('direct_cancellation_id')
+    direct_id = direct_id if isinstance(direct_id, str) and direct_id else None
+    return direct_cancel_followups(fresh, request_id, client_id, direct_id, notify, recovery=True)

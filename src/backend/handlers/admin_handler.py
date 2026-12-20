@@ -4045,24 +4045,42 @@ def handler(event, context):
                     is_request = actual_pk.startswith('REQ#')
                     tx_request_id = actual_pk[len('REQ#'):] if is_request else None
                     tx_client_id = actual_sk[len('CLIENT#'):] if actual_sk.startswith('CLIENT#') else actual_sk
-                    if is_request and action == 'CANCELLED' and prev_status == 'CANCELLED':
-                        # Repeat: no write, audit or notice. Only the idempotent calendar cleanup
-                        # re-runs, so an interrupted cleanup can be completed.
-                        bt.direct_cancel_followups(current_item, tx_request_id, tx_client_id, None, None)
+                    def _bulk_repeat_cancel():
+                        # Repeat: no booking write, audit or new cancellation. The idempotent calendar
+                        # cleanup and the claim-keyed notice are re-checked, so an interrupted
+                        # follow-up completes without another business cancellation.
+                        recov = bt.recover_direct_cancellation(_table, current_item, tx_request_id,
+                                                               tx_client_id, notify_event)
                         results["skipped"] += 1
                         results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
-                                                    "reason": "Already cancelled; calendar cleanup re-checked.",
-                                                    "code": "ALREADY_CANCELLED"})
+                                                    "reason": "Already cancelled; follow-ups re-checked.",
+                                                    "code": "ALREADY_CANCELLED",
+                                                    "codes": [w['code'] for w in (recov or [])]})
+
+                    if is_request and action == 'CANCELLED' and prev_status == 'CANCELLED':
+                        _bulk_repeat_cancel()
+                        continue
+                    if is_request and action == 'APPROVED' and prev_status == 'APPROVED':
+                        # A repeated Back to Approved / Approve must not run the default visit cascade
+                        # again (it would reset in-progress visits and resurrect cancelled ones) or
+                        # send another customer notice.
+                        results["skipped"] += 1
+                        results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                    "reason": "Already approved. Nothing was changed.",
+                                                    "code": bt.CODE_ALREADY_APPROVED})
                         continue
                     transition = (bt.transition_kind(prev_status, new_status)
                                   if is_request and action in ('CANCELLED', 'APPROVED') else None)
                     direct_cancellation_id = None
                     if transition:
                         try:
-                            tx_items, _plan, direct_cancellation_id = bt.prepare(
+                            tx_items, tx_plan, direct_cancellation_id = bt.prepare(
                                 _table, current_item, tx_request_id, tx_client_id, transition, new_status,
                                 user_email, now_iso, {"action": f"ADMIN_{action}", "timestamp": now_iso})
                             refused_code = bt.commit_transition(_table, tx_items)
+                            if not refused_code:
+                                # From here the booking is the committed snapshot.
+                                current_item = bt.committed_parent(tx_plan)
                         except bt.TransitionRefused as refused:
                             refused_code = refused.code
                         except Exception as tx_err:
@@ -4070,6 +4088,9 @@ def handler(event, context):
                             print(f"ERROR: [AdminBulk] {action} transaction failed for {actual_pk}: "
                                   f"{type(tx_err).__name__}")
                             refused_code = bt.CODE_COMMIT_FAILED
+                        if refused_code == bt.CODE_ALREADY_CANCELLED:
+                            _bulk_repeat_cancel()      # a stale read hid an already-applied cancel
+                            continue
                         if refused_code:
                             print(f"REJECTED: [AdminBulk] {action} refused for {actual_pk}: {refused_code}")
                             results["failed" if refused_code == bt.CODE_COMMIT_FAILED else "skipped"] += 1
@@ -4233,7 +4254,8 @@ def handler(event, context):
                                                         'reason': 'Calendar operation failed'})
 
                         # Trigger notifications for relevant changes
-                        if effective_new_status == 'APPROVED' and current_item.get('workflow_type') == 'CUSTOMER_INTAKE':
+                        if (effective_new_status == 'APPROVED' and transition != bt.RESET
+                                and current_item.get('workflow_type') == 'CUSTOMER_INTAKE'):
                             notify_event('CUSTOMER_APPROVED', current_item)
                         elif effective_new_status == 'CANCELLED' and transition != bt.CANCEL:
                             notify_event('VISIT_CANCELLED', current_item)

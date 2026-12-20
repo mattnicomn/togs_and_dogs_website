@@ -350,15 +350,37 @@ def handler(event, context):
         from common import booking_transition as bt
         transition = bt.transition_kind(current_status, new_status)
         direct_cancellation_id = None
+        def _repeat_cancel_response():
+            # A repeat never writes, audits or cancels again. It re-checks the idempotent calendar
+            # cleanup and the claim-keyed notice, so an interrupted follow-up completes without
+            # another business cancellation.
+            repeat_warnings = bt.recover_direct_cancellation(
+                table, request_item, request_id, client_id,
+                notify_event if workflow_type == WorkflowType.VISIT_BOOKING else None)
+            if repeat_warnings is None:
+                return _transition_conflict(event, bt.CODE_STATE_CHANGED, current_status)
+            return success({"message": "This booking is already cancelled. Follow-ups were re-checked.",
+                            "idempotent_replay": True, "new_status": "CANCELLED",
+                            "warnings": repeat_warnings}, event)
+
         if str(current_status).upper() == 'CANCELLED' and str(new_status).upper() == 'CANCELLED':
-            # A repeat never writes, audits, notifies or touches the calendar again.
-            return _transition_conflict(event, bt.CODE_ALREADY_CANCELLED, current_status)
+            return _repeat_cancel_response()
+        if str(current_status).upper() == 'APPROVED' and str(new_status).upper() == 'APPROVED':
+            # A repeated Approve / Back to Approved writes nothing: no default visit cascade (which
+            # would reset in-progress visits and resurrect cancelled ones), no second customer
+            # approval email and no second job-creation call.
+            return _transition_conflict(event, bt.CODE_ALREADY_APPROVED, current_status)
         if transition:
             try:
-                tx_items, _plan, direct_cancellation_id = bt.prepare(
+                tx_items, tx_plan, direct_cancellation_id = bt.prepare(
                     table, request_item, request_id, client_id, transition, new_status,
-                    updated_by, now, audit_note, remove_parent_worker=True)
+                    updated_by, now, audit_note)
             except bt.TransitionRefused as refused:
+                if refused.code == bt.CODE_ALREADY_CANCELLED:
+                    return _repeat_cancel_response()    # a stale read hid an already-applied cancel
+                if refused.code == bt.CODE_CANCELLATION_PENDING:
+                    # BE-CANCEL-1C: a cancellation request that landed first keeps its own contract.
+                    return _cancellation_conflict(event, CANCELLATION_REQUESTED_STATUS)
                 print(f"REJECTED: [Req:{request_id}] {transition} refused: {refused.code}")
                 return _transition_conflict(event, refused.code, current_status)
             refused_code = bt.commit_transition(table, tx_items)
@@ -372,6 +394,8 @@ def handler(event, context):
                 if str(latest.get('status') or '').upper() == CANCELLATION_REQUESTED_STATUS:
                     return _cancellation_conflict(event, CANCELLATION_REQUESTED_STATUS)
                 return _transition_conflict(event, refused_code, current_status)
+            # From here the booking is the committed snapshot (a reset has no staff identity left).
+            request_item = bt.committed_parent(tx_plan)
 
         # BE-CANCEL-1C: the write is conditioned on the booking not having become
         # CANCELLATION_REQUESTED after it was read, so review cannot race the
@@ -420,6 +444,9 @@ def handler(event, context):
                                 "message": ("Cancellation follow-ups completed." if not cancel_warnings
                                             else "Cancelled; some follow-ups did not complete."),
                                 "warnings": cancel_warnings}
+            elif transition == bt.RESET:
+                # A reset is not a new approval: no customer approval email, no job-creation call.
+                notif_result = {"success": True, "message": "No notification needed."}
             else:
                 notif_result = handle_notifications(workflow_type, current_status, new_status, request_item, body)
             
@@ -544,7 +571,7 @@ def handler(event, context):
                         calendar_result = {"status": "calendar_failed" if failed_count else "calendar_deleted", "message": f"Deleted {deleted_count} child calendar events; {failed_count} failed."}
 
             # --- JOB CREATION LAMBDA TRIGGER ---
-            if new_status == 'APPROVED':
+            if new_status == 'APPROVED' and transition != bt.RESET:
                 try:
                     lambda_client = boto3.client('lambda')
                     job_fn_name = os.environ.get('JOB_FUNCTION_NAME')

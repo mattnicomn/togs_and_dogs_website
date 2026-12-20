@@ -216,12 +216,20 @@ def _race(env, mutate):
 
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('change', ['start', 'complete', 'child_tenant', 'parent_status', 'parent_tenant',
-                                    'new_link'])
+                                    'new_link', 'visit_worker', 'parent_worker'])
 def test_concurrent_change_between_plan_and_commit_writes_nothing(env, path, change):
     env.seed('c5', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'}), ('b', 'ASSIGNED')])
 
     def mutate():
-        if change == 'child_tenant':
+        if change == 'visit_worker':
+            j = env.job('b', 'c5')
+            j['worker_id'] = 'w2@example.test'
+            env.table.put_item(Item=j)
+        elif change == 'parent_worker':
+            p = env.req('c5')
+            p['worker_id'] = 'w2@example.test'
+            env.table.put_item(Item=p)
+        elif change == 'child_tenant':
             j = env.job('b', 'c5')
             j['company_id'] = OTHER
             env.table.put_item(Item=j)
@@ -330,33 +338,152 @@ def test_aggregate_size_limit_is_enforced_before_any_write(env, path, monkeypatc
 
 # --- follow-ups, recovery and repeats ----------------------------------------------------------------
 
+def _cycle_keys(env):
+    return [c.args[1]['cancellation_request_id'] for p in PATHS for c in notices(env, p)]
+
+
 @pytest.mark.parametrize('first_path', PATHS)
-def test_interrupted_calendar_cleanup_is_recovered_by_a_repeat_without_a_second_notice(env, first_path):
+@pytest.mark.parametrize('recovery_path', PATHS)
+def test_interrupted_calendar_cleanup_is_recovered_by_a_repeat_on_either_path(env, first_path, recovery_path):
     env.seed('r1', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'})])
     env.side.gcal.return_value = (False, False, 'timeout')
     assert env.act(first_path, 'r1', 'CANCELLED')['statusCode'] == 200
     parent = env.req('r1')
     assert parent['status'] == 'CANCELLED' and env.job('a', 'r1')['google_event_id'] == 'evt-a'
     assert [f['code'] for f in parent['sync_failures']] == ['CALENDAR_CLEANUP_FAILED']
-    sent_before = len(notices(env, first_path))
+    key = f"direct-{parent['direct_cancellation_id']}"
+    assert _cycle_keys(env) == [key]
     env.side.gcal.reset_mock(); env.side.gcal.return_value = (True, False, None)
-    env.side.ah_audit.reset_mock()
-    res = env.act('bulk', 'r1', 'CANCELLED')                         # recovery = bulk repeat
-    assert body(res)['failures'][0]['code'] == 'ALREADY_CANCELLED'
-    assert deleted(env) == ['evt-a'] and 'google_event_id' not in env.job('a', 'r1')
-    assert len(notices(env, 'bulk')) == (0 if first_path == 'review' else sent_before)
-    env.side.ah_audit.assert_not_called()
-    assert env.req('r1')['direct_cancellation_id'] == parent['direct_cancellation_id']
+    env.side.rv_audit.reset_mock(); env.side.ah_audit.reset_mock()
+    res = env.act(recovery_path, 'r1', 'CANCELLED')
+    if recovery_path == 'review':
+        assert res['statusCode'] == 200 and body(res)['idempotent_replay'] is True
+    else:
+        assert body(res)['failures'][0]['code'] == 'ALREADY_CANCELLED'
+    assert deleted(env) == ['evt-a'] and 'google_event_id' not in env.job('a', 'r1')   # repaired once
+    env.side.rv_audit.assert_not_called(); env.side.ah_audit.assert_not_called()       # no second audit
+    after = env.req('r1')
+    assert after['status'] == 'CANCELLED' and after['direct_cancellation_id'] == parent['direct_cancellation_id']
+    assert len(after['audit_log']) == len(parent['audit_log'])                         # no second decision
+    assert set(_cycle_keys(env)) == {key}          # any recovery notice carries the same claim key
 
 
-def test_review_repeat_cancel_is_rejected_before_any_write(env):
+@pytest.mark.parametrize('path', PATHS)
+def test_failed_notification_is_retried_by_a_repeat_with_the_same_claim_key(env, path):
+    env.seed('r5', jobs=[('a', 'ASSIGNED')])
+    m = env.side.rv_notify if path == 'review' else env.side.ah_notify
+    m.return_value = {'success': False, 'message': 'down'}
+    assert env.act(path, 'r5', 'CANCELLED')['statusCode'] == 200
+    assert [f['code'] for f in env.req('r5')['sync_failures']] == ['NOTIFICATION_FAILED']
+    m.return_value = {'success': True, 'message': 'sent'}
+    env.act(path, 'r5', 'CANCELLED')
+    keys = [c.args[1]['cancellation_request_id'] for c in notices(env, path)]
+    assert len(keys) == 2 and len(set(keys)) == 1      # the real service sends once per recipient and key
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_process_interruption_right_after_commit_is_recovered_by_a_repeat(env, path):
+    env.seed('r6', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'})], parent_event='evt-p')
+    with patch.object(bt, 'direct_cancel_followups', side_effect=RuntimeError('killed')):
+        env.act(path, 'r6', 'CANCELLED')
+    parent = env.req('r6')
+    assert parent['status'] == 'CANCELLED' and env.job('a', 'r6')['status'] == 'CANCELLED'
+    assert deleted(env) == [] and notices(env, path) == []        # no external effect happened yet
+    env.act(path, 'r6', 'CANCELLED')                              # the repeat finishes the follow-ups
+    assert sorted(deleted(env)) == ['evt-a', 'evt-p']
+    assert [c.args[1]['cancellation_request_id'] for c in notices(env, path)] == [
+        f"direct-{parent['direct_cancellation_id']}"]
+    assert env.req('r6')['direct_cancellation_id'] == parent['direct_cancellation_id']
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_repeated_submission_changes_and_sends_nothing_new(env, path):
     env.seed('r2', jobs=[('a', 'ASSIGNED')])
-    assert env.act('review', 'r2', 'CANCELLED')['statusCode'] == 200
-    after = env.req('r2'); env.side.rv_notify.reset_mock(); env.side.rv_audit.reset_mock()
-    res = env.act('review', 'r2', 'CANCELLED')
-    assert res['statusCode'] == 409 and body(res)['code'] == bt.CODE_ALREADY_CANCELLED
-    assert env.req('r2') == after
-    env.side.rv_notify.assert_not_called(); env.side.rv_audit.assert_not_called()
+    assert env.act(path, 'r2', 'CANCELLED')['statusCode'] == 200
+    after = env.req('r2')
+    env.side.rv_audit.reset_mock(); env.side.ah_audit.reset_mock()
+    res = env.act(path, 'r2', 'CANCELLED')
+    assert res['statusCode'] == 200
+    state = env.req('r2')
+    assert {k: v for k, v in state.items() if k != 'sync_failures'} == {
+        k: v for k, v in after.items() if k != 'sync_failures'}
+    env.side.rv_audit.assert_not_called(); env.side.ah_audit.assert_not_called()
+
+
+def test_stale_booking_read_after_a_commit_is_a_repeat_not_a_second_cancellation_review(env):
+    env.seed('s1', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'})])
+    stale = env.req('s1')
+    assert env.act('review', 's1', 'CANCELLED')['statusCode'] == 200
+    cancelled = env.req('s1')
+    env.side.rv_audit.reset_mock()
+    with patch.object(rv, 'get_item', side_effect=lambda pk, sk: dict(stale)):
+        res = env.act('review', 's1', 'CANCELLED')
+    assert res['statusCode'] == 200 and body(res)['idempotent_replay'] is True
+    assert env.req('s1')['audit_log'] == cancelled['audit_log']
+    env.side.rv_audit.assert_not_called()
+
+
+def test_stale_booking_read_after_a_commit_is_a_repeat_not_a_second_cancellation_bulk(env):
+    env.seed('s2', jobs=[('a', 'ASSIGNED')])
+    stale = env.req('s2')
+    assert env.act('bulk', 's2', 'CANCELLED')['statusCode'] == 200
+    cancelled = env.req('s2')
+    env.side.ah_audit.reset_mock()
+    with patch.object(ah, '_resolve_admin_record',
+                      side_effect=lambda *a, **k: (dict(stale), stale['PK'], stale['SK'])):
+        res = env.act('bulk', 's2', 'CANCELLED')
+    assert body(res)['failures'][0]['code'] == 'ALREADY_CANCELLED'
+    assert env.req('s2')['audit_log'] == cancelled['audit_log']
+    env.side.ah_audit.assert_not_called()
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_post_commit_calendar_cleanup_reads_visits_strongly(env, path):
+    env.seed('s3', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'}),
+                         ('b', 'COMPLETED', {'completed_at': DONE, 'google_event_id': 'evt-b'})],
+             parent_event='evt-p')
+    real, calls = env.table.get_item, []
+
+    def spy(*a, **k):
+        calls.append(k)
+        return real(*a, **k)
+
+    with patch.object(env.table, 'get_item', side_effect=spy):
+        assert env.act(path, 's3', 'CANCELLED')['statusCode'] == 200
+    reads = [k for k in calls if k.get('Key', {}).get('PK', '').startswith('JOB#')]
+    assert reads and all(k.get('ConsistentRead') is True for k in reads)
+    assert deleted(env) == ['evt-a']          # completed visit's and the parent's event are kept
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_mixed_completed_and_cancelled_visits_keep_history_and_events(env, path):
+    env.seed('m1', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'}),
+                         ('b', 'COMPLETED', {'completed_at': DONE, 'google_event_id': 'evt-b',
+                                             'visit_notes': 'ok'}),
+                         ('c', 'CANCELLED', {'google_event_id': 'evt-c'})], parent_event='evt-p')
+    done = env.job('b', 'm1')
+    assert env.act(path, 'm1', 'CANCELLED')['statusCode'] == 200
+    assert env.job('b', 'm1') == done and env.job('a', 'm1')['status'] == 'CANCELLED'
+    assert env.job('c', 'm1')['status'] == 'CANCELLED'
+    assert sorted(deleted(env)) == ['evt-a', 'evt-c']
+    assert env.req('m1')['google_event_id'] == 'evt-p'     # parent event kept beside a completed visit
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_reassignment_after_commit_never_redirects_the_notice(env, path):
+    env.seed('n1', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'})], worker_id='w1@example.test')
+
+    def reassign_during_cleanup(*a, **k):
+        p = env.req('n1')
+        p['worker_id'] = 'w2@example.test'
+        env.table.put_item(Item=p)
+        return (True, False, None)
+
+    env.side.gcal.side_effect = reassign_during_cleanup
+    assert env.act(path, 'n1', 'CANCELLED')['statusCode'] == 200
+    env.side.gcal.side_effect = None
+    env.act(path, 'n1', 'CANCELLED')                      # recovery after the reassignment
+    assert [c.args[1]['worker_id'] for c in notices(env, path)] == ['w1@example.test', 'w1@example.test']
 
 
 def test_each_direct_cancellation_has_its_own_identity(env):
@@ -371,20 +498,24 @@ def test_each_direct_cancellation_has_its_own_identity(env):
 
 @pytest.mark.parametrize('path', PATHS)
 def test_back_to_approved_resets_open_visits_only(env, path):
-    env.seed('b1', jobs=[('a', 'ASSIGNED', {'google_event_id': 'evt-a'}),
-                         ('b', 'COMPLETED', {'completed_at': DONE}),
-                         ('c', 'CANCELLED')])
+    labels = {'worker_name': 'Sam', 'assigned_at': '2030-01-01T00:00:00+00:00',
+              'assigned_to_email': 'w1', 'assigned_to_name': 'Sam'}
+    env.seed('b1', jobs=[('a', 'ASSIGNED', dict({'google_event_id': 'evt-a'}, **labels)),
+                         ('b', 'COMPLETED', dict({'completed_at': DONE}, **labels)),
+                         ('c', 'CANCELLED')], **labels)
     done, cancelled = env.job('b', 'b1'), env.job('c', 'b1')
     res = env.act(path, 'b1', 'APPROVED')
     assert res['statusCode'] == 200
     a = env.job('a', 'b1')
-    assert a['status'] == 'JOB_CREATED' and 'worker_id' not in a and 'worker_name' not in a
+    assert a['status'] == 'JOB_CREATED'
+    assert not [k for k in bt.ASSIGNMENT_ATTRS if k in a]          # visit staff identity and labels cleared
+    assert done['worker_id'] == 'w1' and done['worker_name'] == 'Sam' and done['assigned_to_name'] == 'Sam'
     assert a['google_event_id'] == 'evt-a'
     assert env.job('b', 'b1') == done                             # completed never touched
     assert env.job('c', 'b1') == cancelled                        # never resurrected
     parent = env.req('b1')
     assert parent['status'] == 'APPROVED'
-    assert ('worker_id' in parent) == (path == 'bulk')            # bulk keeps its parent behaviour
+    assert not [k for k in bt.ASSIGNMENT_ATTRS if k in parent]    # review and bulk now agree
     assert deleted(env) == []
 
 
@@ -436,6 +567,86 @@ def test_transaction_rechecks_observed_state_inside_each_operand(env):
     p, a = items[0]['Update'], items[1]['Update']
     assert '#stat = :obs_stat' in p['ConditionExpression'] and '#cid = :cid' in p['ConditionExpression']
     assert '#jids = :jids' in p['ConditionExpression'] and 'attribute_not_exists(#jid)' in p['ConditionExpression']
-    for part in ('#stat = :obs', '#sat', '#cat', '#cid = :cid', 'attribute_exists(PK)'):
+    for part in ('#stat = :obs', '#sat', '#cat', '#cid = :cid', 'attribute_exists(PK)', '#wid = :wid'):
         assert part in a['ConditionExpression']
+    assert '#wid = :wid' in p['ConditionExpression']       # staff identity pinned on the booking too
     assert p['ExpressionAttributeValues'][':p0'] == direct_id or direct_id in p['ExpressionAttributeValues'].values()
+
+
+# --- Back to Approved: staff identity, notices, job creation, duplicates -----------------------------
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('who', ['parent', 'visit'])
+def test_back_to_approved_concurrent_reassignment_writes_nothing(env, path, who):
+    env.seed('b5', jobs=[('a', 'ASSIGNED'), ('b', 'ASSIGNED')])
+
+    def reassign():
+        rec = env.req('b5') if who == 'parent' else env.job('b', 'b5')
+        rec['worker_id'] = 'w2@example.test'
+        env.table.put_item(Item=rec)
+
+    with _race(env, reassign):
+        res = env.act(path, 'b5', 'APPROVED')
+    assert refused_code(path, res) == bt.CODE_STATE_CHANGED
+    assert env.req('b5')['status'] == 'ASSIGNED'
+    assert all(env.job(j, 'b5')['status'] == 'ASSIGNED' for j in ('a', 'b'))
+
+
+@pytest.mark.parametrize('path, workflow', [('review', 'VISIT_BOOKING'), ('bulk', 'VISIT_BOOKING'),
+                                            ('bulk', 'CUSTOMER_INTAKE')])
+def test_back_to_approved_sends_no_customer_approval_email_and_no_job_invocation(env, path, workflow, monkeypatch):
+    monkeypatch.setenv('JOB_FUNCTION_NAME', 'job-fn')
+    env.seed('b6', jobs=[('a', 'ASSIGNED')], workflow_type=workflow)
+    with patch.object(rv.boto3, 'client') as lam:
+        res = env.act(path, 'b6', 'APPROVED')
+    assert res['statusCode'] == 200 and env.req('b6')['status'] == 'APPROVED'
+    assert env.side.rv_notify.call_args_list == [] and env.side.ah_notify.call_args_list == []
+    lam.assert_not_called()
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_duplicate_back_to_approved_submission_changes_nothing(env, path):
+    env.seed('b7', jobs=[('a', 'ASSIGNED'), ('c', 'CANCELLED')])
+    assert env.act(path, 'b7', 'APPROVED')['statusCode'] == 200
+    parent, a, c = env.req('b7'), env.job('a', 'b7'), env.job('c', 'b7')
+    env.side.rv_notify.reset_mock(); env.side.ah_notify.reset_mock()
+    env.side.rv_audit.reset_mock(); env.side.ah_audit.reset_mock()
+    env.act(path, 'b7', 'APPROVED')
+    assert env.req('b7') == parent and env.job('a', 'b7') == a and env.job('c', 'b7') == c
+    assert env.job('c', 'b7')['status'] == 'CANCELLED'            # never resurrected
+    assert env.side.rv_notify.call_args_list == [] and env.side.ah_notify.call_args_list == []
+    env.side.rv_audit.assert_not_called(); env.side.ah_audit.assert_not_called()
+
+
+def test_review_cancellation_request_landing_between_plan_and_commit_keeps_its_contract(env):
+    env.seed('k1', jobs=[('a', 'ASSIGNED')])
+
+    def request_cancellation():
+        p = env.req('k1'); p['status'] = 'CANCELLATION_REQUESTED'; env.table.put_item(Item=p)
+
+    with _race(env, request_cancellation):
+        res = env.act('review', 'k1', 'CANCELLED')
+    assert res['statusCode'] == 409
+    assert body(res)['code'] == rv.CODE_CANCELLATION_TRANSITION_NOT_ALLOWED
+    assert env.req('k1')['status'] == 'CANCELLATION_REQUESTED'
+    assert env.job('a', 'k1')['status'] == 'ASSIGNED'
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_stale_caller_copy_uses_the_fresh_booking_and_its_current_staff(env, path):
+    """The caller's eventually consistent copy may predate a reassignment; the plan uses the
+    strongly consistent booking, so the cancellation commits and its notice goes to the
+    current assignee (not the stale one)."""
+    env.seed('k2', jobs=[('a', 'ASSIGNED')], worker_id='old@example.test')
+    stale = env.req('k2')
+    p = env.req('k2'); p['worker_id'] = 'new@example.test'; env.table.put_item(Item=p)
+    if path == 'review':
+        ctx = patch.object(rv, 'get_item', side_effect=lambda pk, sk: dict(stale))
+    else:
+        ctx = patch.object(ah, '_resolve_admin_record',
+                           side_effect=lambda *a, **k: (dict(stale), stale['PK'], stale['SK']))
+    with ctx:
+        res = env.act(path, 'k2', 'CANCELLED')
+    assert res['statusCode'] == 200 and env.req('k2')['status'] == 'CANCELLED'
+    assert env.req('k2')['direct_cancellation_worker_id'] == 'new@example.test'
+    assert [c.args[1]['worker_id'] for c in notices(env, path)] == ['new@example.test']
