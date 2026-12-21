@@ -135,13 +135,16 @@ describe('ClientPortal service-type display compatibility', () => {
     const request = makePortalRequest('DOG_WALKING', 0, { status: 'APPROVED' });
     const before = { ...request };
     getClientRequests.mockResolvedValue({ requests: [request] });
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
-    vi.spyOn(window, 'prompt').mockReturnValue('Synthetic cancellation reason');
-    vi.spyOn(window, 'alert').mockImplementation(() => {});
 
     render(<ClientPortal />);
     expect(await screen.findByRole('heading', { name: 'Daily Dog Walking' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await screen.findByRole('dialog', { name: /Request Booking Cancellation/i });
+    fireEvent.change(screen.getByLabelText(/Reason for cancellation/i), {
+      target: { value: 'Synthetic cancellation reason' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Cancellation Request' }));
 
     await waitFor(() => {
       expect(requestCancellation).toHaveBeenCalledWith(

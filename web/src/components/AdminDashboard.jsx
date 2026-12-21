@@ -3,6 +3,12 @@ import { createPortal } from 'react-dom';
 import { signIn, forgotPassword, confirmForgotPassword, getSession, getEffectiveRole } from '../api/auth';
 
 import { getAdminRequests, getAdminRequest, reviewRequest, assignWorker, getGoogleStatus, initiateGoogleAuth, getPet, updatePet, createPet, processCancellationDecision, performAdminAction, purgeRecord, purgeRecordsBulk, getStaff, createStaff, updateStaff, disableStaff, onboardStaff, linkCognitoUser, resendInvite, resetStaffPassword, setStaffTempPassword, getClients, createClient, updateClient, onboardClient, resendClientInvite, resetClientPassword, setClientTempPassword, linkClientCognitoUser, getExportData, createAdminBooking, listAdminClientPets, getTenantInfo, verifyClientMeetGreet } from '../api/client';
+import * as apiClientNamespace from '../api/client';
+const resolveOptionalGetAdminRequest = () =>
+  Object.prototype.hasOwnProperty.call(apiClientNamespace, 'getAdminRequest') &&
+  typeof apiClientNamespace.getAdminRequest === 'function'
+    ? apiClientNamespace.getAdminRequest
+    : null;
 import { SERVICE_TYPES } from '../generated/contracts';
 import { isAdminCreatedBookingEnabled } from '../config/featureFlags';
 import { isMeetGreetBlock } from '../utils/approvalErrors';
@@ -26,7 +32,14 @@ import ClientProfileCard from './ClientProfileCard';
 import StaffProfileCard from './StaffProfileCard';
 import '../Admin.css';
 import { formatFollowupFailure } from '../utils/cancellationFollowups';
-import { formatBookingPetDisplay, formatBookingWindow, resolvePaymentBadge } from '../utils/bookingDisplay';
+import {
+  evaluateWebQuoteStage,
+  formatBookingPetDisplay,
+  formatBookingWindow,
+  formatBusinessTimestamp,
+  resolveBusinessTimeZone,
+  resolvePaymentBadge,
+} from '../utils/bookingDisplay';
 
 // ---------------------------------------------------------------------------
 // WEB-CANCEL-1: owner/admin cancellation decision (explicit Approve / Deny / Dismiss).
@@ -111,7 +124,7 @@ const cancellationBlockedReason = (fresh) => {
   return null;
 };
 
-export const CancellationDecisionModal = ({ request, role, onClose }) => {
+export const CancellationDecisionModal = ({ request, role, onClose, timeZone }) => {
   const { reqId, clientId } = cancellationIds(request);
   const [phase, setPhase] = useState('loading'); // loading | ready | blocked | failed | confirm | submitting | result
   const [snapshot, setSnapshot] = useState(null);
@@ -326,7 +339,7 @@ export const CancellationDecisionModal = ({ request, role, onClose }) => {
           <div style={{ marginBottom: '12px' }}>
             <p style={{ margin: '4px 0' }}>Status: {cancellationStatusLabel(snapshot.status)}</p>
             {snapshot.cancellation_reason ? <p style={{ margin: '4px 0' }}>Reason: {snapshot.cancellation_reason}</p> : null}
-            {snapshot.cancellation_requested_at ? <p style={{ margin: '4px 0', fontSize: '0.85rem', color: 'var(--text-secondary, inherit)' }}>Requested {snapshot.cancellation_requested_at}</p> : null}
+            {snapshot.cancellation_requested_at ? <p style={{ margin: '4px 0', fontSize: '0.85rem', color: 'var(--text-secondary, inherit)' }}>Requested {formatBusinessTimestamp(snapshot.cancellation_requested_at, timeZone)}</p> : null}
           </div>
         )}
         {!!error && <p role="alert" style={{ color: 'var(--warning-color, #d64933)', fontWeight: 600 }}>{error}</p>}
@@ -618,6 +631,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   const [archiveReasonText, setArchiveReasonText] = useState('');
   const [lastKey, setLastKey] = useState(null);
   const [exportModal, setExportModal] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [expandedRequestIds, setExpandedRequestIds] = useState({});
   const toggleRequestExpanded = (key) => {
     setExpandedRequestIds(prev => ({ ...prev, [key]: !prev[key] }));
@@ -635,6 +649,72 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   const [confirmAction, setConfirmAction] = useState(null);
   // Shape: { type: 'staff'|'client', id: string, action: string, name: string, message: string, consequence: string, variant?: 'confirm'|'disable-choice'|'delete-typed'|'temp-password'|'link-email' }
   const [confirmTypedInput, setConfirmTypedInput] = useState('');
+  const [activePoolSnapshot, setActivePoolSnapshot] = useState({ items: [], complete: false, loaded: false });
+  const [closedPoolCounts, setClosedPoolCounts] = useState({});
+  const [initializingRequestIds, setInitializingRequestIds] = useState({});
+  const [menuPosition, setMenuPosition] = useState(null);
+
+  const computeActionsMenuPosition = useCallback((triggerEl, itemCount = 5) => {
+    if (!triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') {
+      return { top: 64, left: 16, openUpward: false };
+    }
+    const rect = triggerEl.getBoundingClientRect();
+    const viewportH = typeof window !== 'undefined' ? (window.innerHeight || 800) : 800;
+    const viewportW = typeof window !== 'undefined' ? (window.innerWidth || 1024) : 1024;
+    const menuWidth = 236;
+    const estimatedHeight = Math.min(360, Math.max(120, itemCount * 48 + 28));
+    const spaceBelow = viewportH - rect.bottom;
+    const openUpward = spaceBelow < estimatedHeight && rect.top > spaceBelow;
+    const left = Math.min(
+      Math.max(8, rect.right - menuWidth),
+      Math.max(8, viewportW - menuWidth - 8)
+    );
+    if (openUpward) {
+      return {
+        bottom: Math.max(8, viewportH - rect.top + 6),
+        left,
+        openUpward: true,
+      };
+    }
+    return {
+      top: Math.max(8, Math.min(viewportH - 72, rect.bottom + 6)),
+      left,
+      openUpward: false,
+    };
+  }, []);
+
+  const closeActionsMenu = useCallback(({ restoreFocus = false } = {}) => {
+    const activeTrigger = restoreFocus
+      ? document.querySelector('button.dropdown-trigger[data-action-menu-open="true"]')
+      : null;
+    setOpenMenuId(null);
+    setMenuPosition(null);
+    if (activeTrigger && typeof activeTrigger.focus === 'function') {
+      activeTrigger.focus();
+    }
+  }, []);
+
+  const openOrToggleActionsMenu = (triggerEl, item, recordKey, { toggle = true, focusFirst = false } = {}) => {
+    const menuKey = item.PK || recordKey;
+    if (toggle && openMenuId === menuKey) {
+      closeActionsMenu();
+      return;
+    }
+    if (!toggle && openMenuId === menuKey) {
+      return;
+    }
+    const state = getWorkflowState(item);
+    const count = state.actions.filter((a) => !['EDIT_PET', 'ASSIGN', 'CHANGE_WORKER'].includes(a)).length;
+    setMenuPosition({ ...computeActionsMenuPosition(triggerEl, count), itemCount: count });
+    setOpenMenuId(menuKey);
+    if (focusFirst) {
+      requestAnimationFrame(() => {
+        const popup = document.querySelector('[data-testid="actions-dropdown-menu"]');
+        const firstBtn = popup?.querySelector('button.dropdown-item:not(:disabled)');
+        if (firstBtn) firstBtn.focus();
+      });
+    }
+  };
   
   const capabilities = {
     canViewScheduler: ['owner', 'admin', 'staff'].includes(role),
@@ -646,24 +726,64 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   };
 
   useEffect(() => {
+    if (!openMenuId) return undefined;
     const handleClickOutside = (event) => {
-      if (openMenuId && !event.target.closest('.action-menu-container')) {
-        setOpenMenuId(null);
+      if (
+        !event.target.closest('.action-menu-container') &&
+        !event.target.closest('.action-dropdown-menu')
+      ) {
+        closeActionsMenu();
+      }
+    };
+    const syncPosition = () => {
+      const activeTrigger = document.querySelector('button.dropdown-trigger[data-action-menu-open="true"]');
+      if (activeTrigger) {
+        setMenuPosition((prev) => ({
+          ...computeActionsMenuPosition(activeTrigger, prev?.itemCount || 5),
+          itemCount: prev?.itemCount || 5,
+        }));
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [openMenuId]);
+    window.addEventListener('resize', syncPosition);
+    window.addEventListener('scroll', syncPosition, true);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('resize', syncPosition);
+      window.removeEventListener('scroll', syncPosition, true);
+    };
+  }, [openMenuId, closeActionsMenu, computeActionsMenuPosition]);
 
   useEffect(() => {
-    const handleEscape = (e) => {
-      if (e.key === 'Escape' && openMenuId) {
-        setOpenMenuId(null);
+    if (!openMenuId) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeActionsMenu({ restoreFocus: true });
+        return;
+      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+      const popup = document.querySelector('[data-testid="actions-dropdown-menu"]');
+      if (!popup) return;
+      const items = Array.from(popup.querySelectorAll('button.dropdown-item:not(:disabled)'));
+      if (items.length === 0) return;
+      e.preventDefault();
+      const currentIdx = items.indexOf(document.activeElement);
+      if (e.key === 'Home') {
+        items[0].focus();
+      } else if (e.key === 'End') {
+        items[items.length - 1].focus();
+      } else if (e.key === 'ArrowDown') {
+        const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+        items[nextIdx].focus();
+      } else if (e.key === 'ArrowUp') {
+        const prevIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1;
+        items[prevIdx].focus();
       }
     };
-    document.addEventListener('keydown', handleEscape);
-    return () => document.removeEventListener('keydown', handleEscape);
-  }, [openMenuId]);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [openMenuId, closeActionsMenu]);
 
   // Scroll lock: prevent background scrolling when any modal is open (mobile iOS Safari fix)
   useEffect(() => {
@@ -736,9 +856,13 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     return false;
   };
   
-  const getStatusClass = (status = "") => {
+  const getStatusClass = (status = "", item = null) => {
     const s = (status || "").toUpperCase();
     if (s === "CANCELLATION_REQUESTED") return "status-chip status-chip--urgent";
+    if ((s === "QUOTE_SENT" || s === "QUOTED" || s === "QUOTE_NEEDED") && item) {
+      const quoteStage = evaluateWebQuoteStage(item);
+      if (quoteStage.chipClass) return quoteStage.chipClass;
+    }
     if (s.includes("NEW") || s.includes("INTAKE") || s.includes("PENDING") || s.includes("REVIEW")) return "status-chip status-chip--new";
     if (s.includes("PROFILE_CREATED")) return "status-chip status-chip--profile";
     if (s.includes("READY") || s.includes("REQUEST")) return "status-chip status-chip--ready";
@@ -761,7 +885,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     
     const status = (item.status || "").toUpperCase();
     if (['QUOTE_NEEDED', 'QUOTE_SENT', 'QUOTED', 'BOOKED', 'ASSIGNED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(status)) return 'VISIT_BOOKING';
-    if (item.worker_id || item.job_id) return 'VISIT_BOOKING';
+    if (item.worker_id || item.job_id || (Array.isArray(item.job_ids) && item.job_ids.length > 0)) return 'VISIT_BOOKING';
     if (item.service_type && item.start_date && ['WALK_30MIN', 'DROPIN_1HR', 'DROPIN_3HR', 'OVERNIGHT'].includes(item.service_type)) return 'VISIT_BOOKING';
     
     return 'CUSTOMER_INTAKE';
@@ -777,14 +901,20 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     if (s === 'MG_COMPLETED') return "M&G Completed";
     if (s === 'PROFILE_CREATED') return "Profile Created";
     if (s === 'READY_FOR_APPROVAL' || s === 'NEW_REQUEST') return workflow === 'VISIT_BOOKING' ? "Booking Ready" : "Onboarding Ready";
-    if (s === 'QUOTE_NEEDED') return "Needs Price Quote";
-    if (s === 'QUOTE_SENT' || s === 'QUOTED') return "Price Quote Sent";
+    if (s === 'QUOTE_NEEDED') {
+      const stage = item ? evaluateWebQuoteStage(item) : null;
+      return stage?.label || "Quote Needed";
+    }
+    if (s === 'QUOTE_SENT' || s === 'QUOTED') {
+      const stage = item ? evaluateWebQuoteStage(item) : null;
+      return stage?.label || "Quote Sent";
+    }
     if (s === 'APPROVED' || s === 'BOOKED') return workflow === 'VISIT_BOOKING' ? "Approved / Ready to Schedule" : "Approved Client";
     if (s === 'ASSIGNED' || s === 'JOB_CREATED' || s === 'SCHEDULED') return "Scheduled with Staff";
     if (s === 'IN_PROGRESS') return "In Progress";
     if (s === 'COMPLETED') return "Visit Completed";
     if (s === 'CANCELLATION_REQUESTED') return "Cancellation Requested";
-    if (s === 'CANCELLATION_DENIED') return "Cancel Denied";
+    if (s === 'CANCELLATION_DENIED') return "Cancellation Denied";
     if (s === 'CANCELLED') return "Cancelled";
     if (s === 'ARCHIVED' || s === 'ARCHIVE') return "Saved for Records";
     if (s === 'DELETED' || s === 'DELETE' || s === 'TRASH') return "Trash";
@@ -1093,15 +1223,22 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       if (view === 'SCHEDULER') {
         const data = await getAdminRequests('ALL');
         if (isSuperseded()) return;
+        const incoming = data.requests || [];
         setAllRequests(prev => {
           const combined = [...prev];
-          (data.requests || []).forEach(newItem => {
+          incoming.forEach(newItem => {
             const index = combined.findIndex(ex => ex.PK === newItem.PK);
             if (index >= 0) combined[index] = newItem;
             else combined.push(newItem);
           });
           return combined;
         });
+        setActivePoolSnapshot({
+          items: incoming,
+          complete: !data.lastKey,
+          loaded: true,
+        });
+        setLastKey(data.lastKey || null);
       } else {
         const terminalStatuses = ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DELETED', 'TRASH', 'ARCHIVE'];
         const isActiveFilter = !terminalStatuses.includes(statusFilter.toUpperCase());
@@ -1128,6 +1265,23 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
           });
           return combined;
         });
+
+        if (isActiveFilter) {
+          if (!startKey && timeframeFilter === 'ALL') {
+            setActivePoolSnapshot({
+              items: rawItems,
+              complete: !data.lastKey,
+              loaded: true,
+            });
+          } else if (startKey) {
+            setActivePoolSnapshot(prev => (prev.loaded ? { ...prev, complete: false } : prev));
+          }
+        } else if (!startKey && timeframeFilter === 'ALL') {
+          setClosedPoolCounts(prev => ({
+            ...prev,
+            [queryStatus]: !data.lastKey ? rawItems.filter(getFilterPredicate(queryStatus)).length : null,
+          }));
+        }
 
         setLastKey(data.lastKey);
       }
@@ -1275,6 +1429,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
         case 'QUOTED':
           if (!isActiveRecord(r)) return false;
           return workflow === 'VISIT_BOOKING' && (stat === 'QUOTED' || stat === 'QUOTE_SENT' || stat === 'QUOTE_NEEDED');
+        case 'CANCELLATION_REQUESTED':
+          if (isDeletedRecord(r) || isArchivedRecord(r) || isDataIssue(r)) return false;
+          return stat === 'CANCELLATION_REQUESTED';
         case 'ASSIGNED':
           if (!isActiveRecord(r)) return false;
           return stat === 'ASSIGNED' || stat === 'SCHEDULED' || stat === 'IN_PROGRESS';
@@ -1307,7 +1464,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
     const state = {
       displayStatus: getStatusLabel(status, item),
-      statusClass: getStatusClass(status),
+      statusClass: getStatusClass(status, item),
       isInvalid: isInvalidAssigned || isDataIssue(item),
       actions: []
     };
@@ -1523,23 +1680,37 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
   const filterCounts = React.useMemo(() => {
     try {
-      const filters = [
-          'INTAKE_QUEUE', 'MEET_GREET_REQUIRED', 'READY_FOR_APPROVAL',
-          'BOOKING_QUEUE', 'QUOTED', 'ASSIGNED', 'COMPLETED',
-          'ALL', 'NEEDS_ACTION', 'DATA_ISSUES', 'UNASSIGNED',
-          'CANCELLED', 'ARCHIVED', 'DELETED'
+      const activeFilters = [
+        'INTAKE_QUEUE', 'MEET_GREET_REQUIRED', 'READY_FOR_APPROVAL',
+        'BOOKING_QUEUE', 'QUOTED', 'CANCELLATION_REQUESTED', 'ASSIGNED',
+        'ALL', 'NEEDS_ACTION', 'DATA_ISSUES', 'UNASSIGNED',
       ];
+      const closedFilters = ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DELETED'];
       const counts = {};
-      const reqs = allRequests || [];
-      filters.forEach(f => {
-          counts[f] = reqs.filter(getFilterPredicate(f)).length;
+
+      if (timeframeFilter !== 'ALL') {
+        [...activeFilters, ...closedFilters].forEach((f) => {
+          counts[f] = null;
+        });
+        return counts;
+      }
+
+      const canUseActiveSnapshot = activePoolSnapshot.loaded && activePoolSnapshot.complete;
+      activeFilters.forEach((f) => {
+        counts[f] = canUseActiveSnapshot
+          ? activePoolSnapshot.items.filter(getFilterPredicate(f)).length
+          : null;
+      });
+
+      closedFilters.forEach((f) => {
+        counts[f] = typeof closedPoolCounts[f] === 'number' ? closedPoolCounts[f] : null;
       });
       return counts;
     } catch (err) {
       console.error("Critical: filterCounts calculation crashed", err);
       return {};
     }
-  }, [allRequests]);
+  }, [activePoolSnapshot, closedPoolCounts, timeframeFilter]);
 
   // Stale selections are cleared on filter changes by fetchAllData(), which resets
   // selectedIds synchronously before its first await on every fresh (non-paged) fetch.
@@ -2478,6 +2649,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
   const handleExportData = async () => {
     try {
+      setIsExporting(true);
       setLoading(true);
       const data = await getExportData();
 
@@ -2753,6 +2925,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       console.error("Export failed:", err);
       showNotification("Export failed: " + err.message, "error");
     } finally {
+      setIsExporting(false);
       setLoading(false);
     }
   };
@@ -2838,8 +3011,11 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                      (pk.startsWith('CLIENT#') ? pk.split('#')[1] : 
                      (sk.startsWith('CLIENT#') ? sk.split('#')[1] : null));
     
-    // Job ID: Priority to job_id field (often present in REQUEST after approval), then PK if entity is JOB
-    const jobId = item.job_id || (item.entity_type === 'JOB' ? pk.split('#')[1] : null);
+    // Job ID: Priority to job_id, then first valid job_ids[] entry on multi-visit REQUEST records, then PK if entity is JOB
+    const firstLinkedJobId = Array.isArray(item.job_ids)
+      ? (item.job_ids.find((id) => typeof id === 'string' && id.trim().length > 0) || null)
+      : null;
+    const jobId = item.job_id || firstLinkedJobId || (item.entity_type === 'JOB' ? pk.split('#')[1] : null);
     
     return { reqId, clientId, jobId };
   };
@@ -2861,6 +3037,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     try {
       setLoading(true);
       const response = await reviewRequest(reqId, clientId, type === 'APPROVE' ? 'APPROVED' : 'DECLINED', adminNote);
+      fetchGenerationRef.current += 1;
       
       const successMsg = response.message || (type === 'APPROVE' ? 'Approved successfully.' : 'Declined successfully.');
       const notifType = response.notification_result?.success === false ? 'warning' : getCalendarNotificationType(response);
@@ -2869,7 +3046,10 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       setDecisionModal(null);
       setAdminNote('');
       setModalErrorCode(null);
-      fetchAllData();
+      await fetchAllData();
+      if (type === 'APPROVE' && !resolveIds(item).jobId) {
+        void refreshApprovedBookingReadiness({ ...item, status: 'APPROVED' });
+      }
     } catch (err) {
       setModalError(err.message || "An error occurred during review.");
       setModalErrorCode(err.code || null);
@@ -3007,11 +3187,13 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     };
 
     let actionSucceeded = false;
+    let resolvedTargetStatus = null;
 
     try {
       setLoading(true);
       const response = await updateRecordStatus(req, action, note, extraData);
       actionSucceeded = true;
+      fetchGenerationRef.current += 1;
 
       const statusMap = {
         'APPROVE': 'APPROVED',
@@ -3023,6 +3205,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
         'UNARCHIVE': 'UNARCHIVE'
       };
       const targetStatus = statusMap[action] || action;
+      resolvedTargetStatus = targetStatus;
 
       // Use backend message if available (includes calendar sync results), otherwise fallback to local map
       const successMsg = response?.message || actionSuccessMessages[action] || actionSuccessMessages[targetStatus] || `Status updated to ${getStatusLabel(targetStatus)}.`;
@@ -3032,7 +3215,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       );
 
       // Reconcile local state immediately to prevent stale display while refresh is in flight
-      setAllRequests(prev => prev.map(item =>
+      const applyOptimisticStatus = (list) => list.map(item =>
         (item.PK === req.PK && item.SK === req.SK)
         ? { 
             ...item, 
@@ -3040,7 +3223,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
             is_test_booking: action === 'MARK_TEST' ? true : (action === 'UNMARK_TEST' ? false : item.is_test_booking)
           }
         : item
-      ));
+      );
+      setAllRequests(applyOptimisticStatus);
+      setActivePoolSnapshot(prev => (prev.loaded ? { ...prev, items: applyOptimisticStatus(prev.items) } : prev));
 
       // Close modals if they are open for this item
       if (selectedPet?._originItem?.PK === req.PK) {
@@ -3065,6 +3250,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     // never overwrites the action result notification.
     try {
       await fetchAllData();
+      if (actionSucceeded && resolvedTargetStatus === 'APPROVED' && !resolveIds(req).jobId) {
+        void refreshApprovedBookingReadiness({ ...req, status: 'APPROVED' });
+      }
     } catch (refreshErr) {
       console.warn("Post-action refresh failed:", refreshErr);
       if (actionSucceeded) {
@@ -3456,11 +3644,64 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
   const mergeRefreshedRequest = (requestId, refreshedRequest) => {
     if (!refreshedRequest) return;
-    setAllRequests(prev => prev.map(item => (
-      getRequestId(item) === requestId
-        ? { ...item, ...refreshedRequest }
-        : item
-    )));
+    const mergeInList = (list) => {
+      let matched = false;
+      const next = list.map((item) => {
+        if (getRequestId(item) === requestId) {
+          matched = true;
+          return { ...item, ...refreshedRequest };
+        }
+        return item;
+      });
+      return matched ? next : list;
+    };
+    setAllRequests(mergeInList);
+    setActivePoolSnapshot((prev) => (prev.loaded ? { ...prev, items: mergeInList(prev.items) } : prev));
+  };
+
+  const refreshApprovedBookingReadiness = async (item) => {
+    const { reqId, clientId } = resolveIds(item);
+    if (!reqId) return false;
+    setInitializingRequestIds((prev) => ({ ...prev, [reqId]: true }));
+    const fetchSingle = resolveOptionalGetAdminRequest();
+    try {
+      for (let attempt = 0; attempt < APPROVAL_JOB_REFRESH_ATTEMPTS; attempt += 1) {
+        let candidate = null;
+        if (fetchSingle && clientId) {
+          try {
+            const detail = await fetchSingle(reqId, clientId);
+            if (detail && (detail.request_id === reqId || getRequestId(detail) === reqId)) {
+              candidate = detail;
+            }
+          } catch {
+            // Fall back to list read below
+          }
+        }
+        if (!candidate) {
+          const data = await getAdminRequests('ALL');
+          candidate = (data?.requests || []).find((entry) => getRequestId(entry) === reqId) || null;
+        }
+        if (candidate) {
+          mergeRefreshedRequest(reqId, candidate);
+          if (hasInitializedJob(candidate)) {
+            return true;
+          }
+        }
+        if (attempt < APPROVAL_JOB_REFRESH_ATTEMPTS - 1) {
+          await waitForApprovalJobRefresh();
+        }
+      }
+      return false;
+    } catch (err) {
+      showNotification('Could not confirm visit setup yet: ' + (err?.message || 'retry shortly.'), 'warning');
+      return false;
+    } finally {
+      setInitializingRequestIds((prev) => {
+        const next = { ...prev };
+        delete next[reqId];
+        return next;
+      });
+    }
   };
 
   // Ordinary navigation (reconcile = false) is purely local: both the immediate and the
@@ -3725,12 +3966,33 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       return (s === 'APPROVED' || s === 'BOOKED' || s === 'JOB_CREATED') && !r.worker_id;
     };
 
-    const stats = {
-      intake: allRequests.filter(getFilterPredicate('INTAKE_QUEUE')).length,
-      unassigned: allRequests.filter(unassignedPredicate).length,
-      scheduled: allRequests.filter(getFilterPredicate('ASSIGNED')).length,
-      alerts: allRequests.filter(r => r.status === 'CANCELLATION_REQUESTED').length
-    };
+    const terminalStatuses = ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DELETED', 'TRASH', 'ARCHIVE'];
+    const isActiveListComplete =
+      timeframeFilter === 'ALL' &&
+      !lastKey &&
+      !terminalStatuses.includes((statusFilter || '').toUpperCase());
+    const statSource =
+      activePoolSnapshot.loaded && activePoolSnapshot.complete
+        ? activePoolSnapshot.items
+        : isActiveListComplete
+          ? allRequests
+          : null;
+
+    const stats = statSource
+      ? {
+          intake: statSource.filter(getFilterPredicate('INTAKE_QUEUE')).length,
+          unassigned: statSource.filter(unassignedPredicate).length,
+          scheduled: statSource.filter(getFilterPredicate('ASSIGNED')).length,
+          alerts: statSource.filter((r) => r.status === 'CANCELLATION_REQUESTED').length,
+        }
+      : {
+          intake: null,
+          unassigned: null,
+          scheduled: null,
+          alerts: (activePoolSnapshot.loaded ? activePoolSnapshot.items : allRequests).filter(
+            (r) => r.status === 'CANCELLATION_REQUESTED'
+          ).length,
+        };
 
     return (
       <div className="admin-stats-grid">
@@ -3738,25 +4000,25 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
           className="stat-card"
           role="button"
           tabIndex={0}
-          aria-label={`Intake Queue: ${stats.intake} new registrations. Click to view.`}
+          aria-label={`Intake Queue: ${stats.intake ?? 'unavailable'} new registrations. Click to view.`}
           onClick={() => { setView('LIST'); setStatusFilter('NEEDS_ACTION'); }}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setView('LIST'); setStatusFilter('NEEDS_ACTION'); } }}
         >
           <span className="label">Intake Queue</span>
-          <span className="value">{stats.intake}</span>
+          <span className="value">{stats.intake ?? '—'}</span>
           <span className="trend neutral">New registrations</span>
         </div>
         <div
           className="stat-card"
           role="button"
           tabIndex={0}
-          aria-label={`Needs Assignment: ${stats.unassigned} approved with no staff. Click to view.`}
+          aria-label={`Needs Assignment: ${stats.unassigned ?? 'unavailable'} approved with no staff. Click to view.`}
           onClick={() => { setView('LIST'); setStatusFilter('UNASSIGNED'); }}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setView('LIST'); setStatusFilter('UNASSIGNED'); } }}
         >
           <span className="label">Needs Assignment</span>
-          <span className="value" style={{ color: stats.unassigned > 0 ? 'var(--warning-color)' : 'inherit' }}>
-            {stats.unassigned}
+          <span className="value" style={{ color: (stats.unassigned || 0) > 0 ? 'var(--warning-color)' : 'inherit' }}>
+            {stats.unassigned ?? '—'}
           </span>
           <span className="trend">Approved, no staff</span>
         </div>
@@ -3764,12 +4026,12 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
           className="stat-card"
           role="button"
           tabIndex={0}
-          aria-label={`Scheduled Visits: ${stats.scheduled} total upcoming. Click to view scheduler.`}
+          aria-label={`Scheduled Visits: ${stats.scheduled ?? 'unavailable'} total upcoming. Click to view scheduler.`}
           onClick={() => { setView('SCHEDULER'); setStatusFilter('ALL'); }}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setView('SCHEDULER'); setStatusFilter('ALL'); } }}
         >
           <span className="label">Scheduled Visits</span>
-          <span className="value">{stats.scheduled}</span>
+          <span className="value">{stats.scheduled ?? '—'}</span>
           <span className="trend neutral">Total upcoming</span>
         </div>
         {stats.alerts > 0 && (
@@ -3779,8 +4041,21 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
             role="button"
             tabIndex={0}
             aria-label={`Alerts: ${stats.alerts} cancellation requests. Click to view.`}
-            onClick={() => { setView('LIST'); setStatusFilter('ALL'); }}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setView('LIST'); setStatusFilter('ALL'); } }}
+            onClick={() => {
+              if (capabilities.canViewRequestList) {
+                setView('LIST');
+                setStatusFilter('CANCELLATION_REQUESTED');
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                if (capabilities.canViewRequestList) {
+                  setView('LIST');
+                  setStatusFilter('CANCELLATION_REQUESTED');
+                }
+              }
+            }}
           >
             <span className="label" style={{ color: 'var(--warning-color)' }}>Alerts</span>
             <span className="value" style={{ color: 'var(--warning-color)' }}>{stats.alerts}</span>
@@ -4584,7 +4859,8 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                     className={`filter-option ${statusFilter === f.id ? 'active' : ''}`}
                     onClick={() => setStatusFilter(f.id)}
                   >
-                    {f.label} <span className="filter-count">({filterCounts[f.id] || 0})</span>
+                    {f.label}
+                    {filterCounts[f.id] != null && <>{' '}<span className="filter-count">({filterCounts[f.id]})</span></>}
                   </button>
                 ))}
               </div>
@@ -4594,6 +4870,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                 {[
                   { id: 'BOOKING_QUEUE', label: 'Booking Queue' },
                   { id: 'QUOTED', label: 'Price Quotes' },
+                  { id: 'CANCELLATION_REQUESTED', label: 'Pending Cancellations' },
                   { id: 'ASSIGNED', label: 'Scheduled with Staff' },
                   { id: 'COMPLETED', label: 'Visit Completed' },
                 ].map(f => (
@@ -4602,7 +4879,8 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                     className={`filter-option ${statusFilter === f.id ? 'active' : ''}`}
                     onClick={() => setStatusFilter(f.id)}
                   >
-                    {f.label} <span className="filter-count">({filterCounts[f.id] || 0})</span>
+                    {f.label}
+                    {filterCounts[f.id] != null && <>{' '}<span className="filter-count">({filterCounts[f.id]})</span></>}
                   </button>
                 ))}
               </div>
@@ -4619,7 +4897,8 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                     className={`filter-option ${statusFilter === f.id ? 'active' : ''}`}
                     onClick={() => setStatusFilter(f.id)}
                   >
-                    {f.label} <span className="filter-count">({filterCounts[f.id] || 0})</span>
+                    {f.label}
+                    {filterCounts[f.id] != null && <>{' '}<span className="filter-count">({filterCounts[f.id]})</span></>}
                   </button>
                 ))}
               </div>
@@ -4639,7 +4918,12 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                   className={`filter-option ${statusFilter === f.id ? 'active' : ''}`}
                   onClick={() => setStatusFilter(f.id)}
                 >
-                  {f.label} <span className="filter-count" style={{ float: 'right', opacity: 0.7, fontSize: '11px', fontWeight: 'bold' }}>({filterCounts[f.id] || 0})</span>
+                  {f.label}
+                  {filterCounts[f.id] != null && (
+                    <>{' '}<span className="filter-count" style={{ float: 'right', opacity: 0.7, fontSize: '11px', fontWeight: 'bold' }}>
+                      ({filterCounts[f.id]})
+                    </span></>
+                  )}
                 </button>
               ))}
 
@@ -4760,6 +5044,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
             <CancellationDecisionModal
               request={cancellationDecisionTarget}
               role={role}
+              timeZone={resolveBusinessTimeZone(tenantInfo)}
               onClose={closeCancellationDecision}
             />
           )}
@@ -5608,7 +5893,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                             <div className="status-cell">
                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                                 <span className={`${state.statusClass} ${state.isInvalid ? 'status-chip--urgent' : ''}`}>
-                                  {state.isInvalid ? "Needs Assignment" : getStatusLabel(item.status)}
+                                  {state.isInvalid ? "Needs Assignment" : getStatusLabel(item.status, item)}
                                 </span>
                                 {renderPaymentStatusChip(item)}
                                 {item.status === 'COMPLETED' && item.visit_notes && (
@@ -5658,13 +5943,27 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                                       </>
                                     )}
                                   </select>
+                                ) : (String(item.status || '').toUpperCase() === 'APPROVED' && !resolveIds(item).jobId) ? (
+                                  initializingRequestIds[getRequestId(item)] ? (
+                                    <button type="button" className="btn-small primary-outline" disabled>
+                                      Initializing...
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => refreshApprovedBookingReadiness(item)}
+                                      className="btn-small primary-outline"
+                                    >
+                                      Refresh Visit Setup
+                                    </button>
+                                  )
                                 ) : (
-                                  <button 
+                                  <button
+                                    type="button"
                                     onClick={() => openAssignmentHandoff(item)}
                                     className={`btn-small ${item.worker_id ? 'success' : 'primary-outline'}`}
-                                    disabled={!resolveIds(item).jobId && String(item.status || '').toUpperCase() === 'APPROVED'}
                                   >
-                                    {item.worker_id || (String(item.status || '').toUpperCase() === 'APPROVED' && !resolveIds(item).jobId ? 'Initializing...' : primaryAction?.label || 'Change Sitter')}
+                                    {item.worker_id || primaryAction?.label || 'Change Sitter'}
                                   </button>
                                 )}
                               </div>
@@ -5675,12 +5974,25 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                         })()}
                       </td>
                       <td data-label="Actions">
-                        <div className="action-menu-container">
+                        <div className="action-menu-container" style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          {String(item.status || '').toUpperCase() === 'CANCELLATION_REQUESTED' && canDecideCancellation(role) && (
+                            <button
+                              type="button"
+                              className="btn-small primary"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleProcessCancellation(item);
+                              }}
+                            >
+                              Decide Cancellation
+                            </button>
+                          )}
                           {(() => {
                             const { primaryAction } = getGuidedActions(item);
                             if (primaryAction?.semantic !== GUIDED_ACTION_SEMANTICS.CALENDAR_NAVIGATION) return null;
                             return (
                               <button
+                                type="button"
                                 className="btn-small primary"
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -5692,20 +6004,40 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                             );
                           })()}
                           <button 
+                            type="button"
                             className="button-secondary btn-small dropdown-trigger" 
                             onClick={(e) => {
                               e.stopPropagation();
-                              setOpenMenuId(openMenuId === item.PK ? null : item.PK);
+                              openOrToggleActionsMenu(e.currentTarget, item, recordKey, { toggle: true });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'ArrowDown') {
+                                e.preventDefault();
+                                openOrToggleActionsMenu(e.currentTarget, item, recordKey, { toggle: false, focusFirst: true });
+                              }
                             }}
                             aria-haspopup="true"
-                            aria-expanded={openMenuId === item.PK}
+                            aria-expanded={openMenuId === (item.PK || recordKey)}
+                            data-action-menu-open={openMenuId === (item.PK || recordKey) ? 'true' : undefined}
                             aria-label={`Actions for ${item.pet_names || item.client_name || 'this record'}`}
                           >
                             Actions <span className="chevron">▾</span>
                           </button>
                           
-                          {openMenuId === item.PK && (
-                            <div className="action-dropdown-menu card shadow-lg">
+                          {openMenuId === (item.PK || recordKey) && createPortal(
+                            <div
+                              data-testid="actions-dropdown-menu"
+                              data-placement={menuPosition?.openUpward ? 'top' : 'bottom'}
+                              className="action-dropdown-menu action-dropdown-menu--portal card shadow-lg"
+                              style={{
+                                position: 'fixed',
+                                zIndex: 3500,
+                                left: `${menuPosition?.left ?? 16}px`,
+                                ...(menuPosition?.openUpward
+                                  ? { bottom: `${menuPosition.bottom}px` }
+                                  : { top: `${menuPosition?.top ?? 64}px` }),
+                              }}
+                            >
                                {(() => {
                                  const state = getWorkflowState(item);
                                  const availableActions = state.actions.filter(a => !['EDIT_PET', 'ASSIGN', 'CHANGE_WORKER'].includes(a));
@@ -5714,13 +6046,17 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                                    return <div className="dropdown-item empty">No actions available</div>;
                                  }
 
-                                 return availableActions.map(action => {
-                                   // PURGE_FOREVER: distinct logic
+                                 const destructiveSet = new Set(['CANCEL', 'DELETE', 'PURGE_FOREVER']);
+                                 const standardActions = availableActions.filter(a => !destructiveSet.has(a));
+                                 const destructiveActions = availableActions.filter(a => destructiveSet.has(a));
+
+                                 const renderMenuButton = (action) => {
                                    if (action === 'PURGE_FOREVER') {
                                      return (
                                        <button
+                                         type="button"
                                          key="PURGE_FOREVER"
-                                         onClick={(e) => { e.stopPropagation(); setPurgeModal({ item }); setOpenMenuId(null); }}
+                                         onClick={(e) => { e.stopPropagation(); setPurgeModal({ item }); closeActionsMenu(); }}
                                          className="dropdown-item dangerous"
                                          title="Permanently delete this record — cannot be undone"
                                        >
@@ -5741,16 +6077,17 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                                      'PROCESS_CANCELLATION': 'Review Cancellation'
                                    };
                                    
-                                   const isDangerous = ['DELETE', 'CANCEL'].includes(action);
+                                   const isDangerous = destructiveSet.has(action);
                                    const workflowItem = { ...item, workflow_type: determineWorkflowType(item) };
                                    const guidedAction = describeGuidedWorkflowAction(workflowItem, action);
                                    
                                    return (
                                      <button 
+                                       type="button"
                                        key={action}
                                        onClick={(e) => { 
                                          e.stopPropagation(); 
-                                         setOpenMenuId(null);
+                                         closeActionsMenu();
                                          if (action === 'ARCHIVE') {
                                            setArchiveConfirmModal({ item });
                                          } else if (action === 'PROCESS_CANCELLATION') {
@@ -5766,9 +6103,20 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                                        {guidedAction.label || labels[action] || action}
                                      </button>
                                    );
-                                 });
+                                 };
+
+                                 return (
+                                   <>
+                                     {standardActions.map(renderMenuButton)}
+                                     {standardActions.length > 0 && destructiveActions.length > 0 && (
+                                       <div role="separator" className="dropdown-divider" />
+                                     )}
+                                     {destructiveActions.map(renderMenuButton)}
+                                   </>
+                                 );
                                })()}
-                            </div>
+                            </div>,
+                            document.body
                           )}
                         </div>
                       </td>
@@ -5792,10 +6140,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                                 <strong style={{ fontSize: '0.85rem', color: 'var(--text-muted)', display: 'block', marginBottom: '8px' }}>Visit Completion Info:</strong>
                                 <div style={{ display: 'flex', gap: '24px', marginBottom: '8px', fontSize: '0.9rem' }}>
                                   <span><strong>Completed By:</strong> {item.completed_by || 'Unknown'}</span>
-                                  <span><strong>Completed At:</strong> {item.completed_at ? new Date(item.completed_at).toLocaleString('en-US', {
-                                    month: 'short', day: 'numeric', year: 'numeric',
-                                    hour: 'numeric', minute: '2-digit', hour12: true
-                                  }) : 'N/A'}</span>
+                                  <span><strong>Completed At:</strong> {item.completed_at ? formatBusinessTimestamp(item.completed_at, tenantInfo) : 'N/A'}</span>
                                 </div>
                                 <div style={{ 
                                   whiteSpace: 'pre-wrap', 
@@ -5841,6 +6186,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                             statusFilter === 'DELETED' || statusFilter === 'TRASH' ? 'Trash is empty.' :
                             statusFilter === 'COMPLETED' ? 'No completed visits yet.' :
                             statusFilter === 'CANCELLED' ? 'No cancelled records.' :
+                            statusFilter === 'CANCELLATION_REQUESTED' ? 'No pending cancellation requests.' :
                             statusFilter === 'ARCHIVED' ? 'No archived records.' :
                             'No records match the current filter.'
                           )}
@@ -6107,22 +6453,60 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
               }
             }
           }}
-          onQuoteUpdated={async (updatedOriginItem) => {
-            // W2B: authoritative reconciliation after a canonical quote PATCH.
-            // Re-fetch dashboard data, then re-select the request so the CareCard
-            // (and AdminQuoteEditor) re-render from the refreshed REQUEST record.
-            // The PATCH has already succeeded by the time this runs; we log AND
-            // rethrow a refresh failure so the editor can surface a non-destructive
-            // "saved but not refreshed" warning (never a save-failed message).
-            if (updatedOriginItem) {
+          onQuoteUpdated={async (requestIdOrItem) => {
+            // W2B/B3-A: AdminQuoteEditor passes a string `requestId` (or an origin record).
+            // Re-fetch authoritative REQUEST state and update both the dashboard list and
+            // CareCard's `_originItem` without clobbering loaded `_allPets` or spreading a string.
+            const targetReqId =
+              typeof requestIdOrItem === 'string'
+                ? requestIdOrItem
+                : getRequestId(requestIdOrItem) || getRequestId(selectedPet?._originItem);
+            const targetClientId =
+              (requestIdOrItem && typeof requestIdOrItem === 'object' ? requestIdOrItem.client_id : null) ||
+              resolveIds(selectedPet?._originItem).clientId;
+            if (!targetReqId) return;
+
+            let detailRecord = null;
+            const fetchSingle = resolveOptionalGetAdminRequest();
+            if (fetchSingle && targetClientId) {
               try {
-                await fetchAllData();
-                await handleSelectPet(updatedOriginItem);
-              } catch(e) {
-                console.error("Failed to refresh quote details:", e);
-                throw e;
+                const detail = await fetchSingle(targetReqId, targetClientId);
+                if (detail && (detail.request_id === targetReqId || getRequestId(detail) === targetReqId)) {
+                  detailRecord = detail;
+                }
+              } catch {
+                // Fall back to list reconciliation below
               }
             }
+
+            const listData = await getAdminRequests('ALL');
+            const listItems = listData?.requests || [];
+            const listMatch = listItems.find((entry) => getRequestId(entry) === targetReqId) || null;
+            const freshOrigin = detailRecord
+              ? { ...(selectedPet?._originItem || {}), ...(listMatch || {}), ...detailRecord }
+              : listMatch;
+
+            if (!freshOrigin) {
+              throw new Error('Updated quote state could not be found in refreshed requests.');
+            }
+
+            if (timeframeFilter === 'ALL' && !lastKey) {
+              setActivePoolSnapshot({
+                items: listItems.map((entry) => (getRequestId(entry) === targetReqId ? { ...entry, ...freshOrigin } : entry)),
+                complete: !listData?.lastKey,
+                loaded: true,
+              });
+            }
+            mergeRefreshedRequest(targetReqId, freshOrigin);
+            setSelectedPet((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: freshOrigin.status || prev.status,
+                    _originItem: { ...(prev._originItem || {}), ...freshOrigin },
+                  }
+                : prev
+            );
           }}
           onAssign={async (originItem, workerId) => {
             // Release 4E: Inline staff assignment from CareCard
@@ -6492,9 +6876,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
               <button 
                 className="button-primary" 
                 onClick={handleExportData}
-                disabled={loading}
+                disabled={isExporting}
               >
-                {loading ? 'Preparing Backup...' : 'Confirm & Download'}
+                {isExporting ? 'Preparing Backup...' : 'Confirm & Download'}
               </button>
             </div>
           </div>
