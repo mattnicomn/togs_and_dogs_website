@@ -1,6 +1,7 @@
 # B3/B4 Visit-Level Backend Contract
 
-**Status:** contract revision 3 (2026-12-21; revision 2 2026-12-20), updated with Matthew's product directions. The read
+**Status:** contract revision 4 (2026-12-21: overdue unfinished visits and staff row categories;
+revision 3 2026-12-21; revision 2 2026-12-20), updated with Matthew's product directions. The read
 contract is implemented in source in the stacked Draft PR `feat/b3-visit-read-contract` (on #112,
 which is on #106). Nothing is deployed.
 **Mock fixtures:** [`shared/fixtures/b3-visit-reads.json`](../../shared/fixtures/b3-visit-reads.json)
@@ -43,9 +44,18 @@ Lambda):
 ## 3. Queues and ordering
 
 `queue`: `assigned` (not started), `in_progress`, `unassigned`, `completed`, `cancelled`,
-`cancellation_pending` (active visits of bookings in `CANCELLATION_REQUESTED`).
+`cancellation_pending` (active visits of bookings in `CANCELLATION_REQUESTED`),
+`overdue_in_progress` (see below).
 Parameters: `from`, `to` (business-local `YYYY-MM-DD`, at most 62 days; defaults: today to today+13,
-or today−29 to today for completed/cancelled), `limit` 1–100 (default 50), `cursor`.
+today−2 to today+13 for `in_progress`, or today−29 to today for completed/cancelled), `limit` 1–100
+(default 50), `cursor`.
+
+**Overdue unfinished visits** (revision 4): a visit that was started and not completed, dated
+**more than 2 days before today** (any age), is *overdue*. `queue=overdue_in_progress` lists all of
+them, oldest first, ignoring `from`/`to` (`from: null`, `to` = today−3). It reads the same status
+partitions as `in_progress` under the same work budget, so it is bounded and reports
+`complete: false` rather than a partial list. `in_progress` (today−2 onward by default) and
+`overdue_in_progress` never overlap and together cover every unfinished started visit.
 
 **Ordering is global within the date range, across pages** (product direction C). No new index:
 - Each request reads every visit of the tenant in the queue's visit statuses from `StatusIndex`
@@ -114,9 +124,13 @@ Page: `{"queue", "from", "to", "consistency", "complete": true, "visits": [...],
 ```json
 {"counts": {"assigned": {"count": 4, "exact": true},
             "completed": {"count": null, "exact": false, "reason": "READ_LIMIT_REACHED"},
+            "overdue_in_progress": {"count": 1, "exact": true},
             "cancellation_requests": {"count": 2, "exact": true},
             "cancellation_pending_visits": {"count": null, "exact": false, "reason": "UNVERIFIABLE_VISIT_LINKS"}}}
 ```
+
+`in_progress` counts from today−2 unless `from` is given. `overdue_in_progress` is not
+date-filtered and matches the `overdue_in_progress` queue.
 
 `cancellation_requests` counts **owner decisions** (bookings in `CANCELLATION_REQUESTED`, not
 date-filtered). `cancellation_pending_visits` counts **affected active visits** in the date range.
@@ -132,7 +146,12 @@ A `null` count is unknown. **Never display it as 0.**
   B2 start deadline); and **any started, not completed visit from the last 2 days**, so a visit
   started before midnight stays reachable until completed. Each row carries
   `actions: {can_start, can_complete, start_blocked_reason, start_deadline_at}` from the B2 rules
-  (display only; the start and complete endpoints re-check).
+  (display only; the start and complete endpoints re-check). The `today` response also carries
+  `overdue_in_progress: {count, exact}`: the caller's own overdue visits, each re-verified like a
+  returned row; `count: null, exact: false, reason` when the budget runs out (never show 0).
+- `overdue`: the caller's own started, not completed visits dated more than 2 days ago (any age),
+  oldest first (`from: null`, `to` = today−3). Rows carry `actions`, so the visit can still be
+  completed.
 - `upcoming`: assigned, not started or in progress, tomorrow to +14 days by default. Never
   cancelled or completed rows.
 - `history`: completed or cancelled visits whose **visit date or outcome date** is in the range
@@ -142,6 +161,11 @@ A `null` count is unknown. **Never display it as 0.**
 is the caller's email, in the caller's tenant. Rows omit `client_id` and show only the staff
 member's own name. A visit reset by Back to Approved no longer carries a worker and leaves the
 schedule.
+
+Every staff row carries `category`, so the UI can separate the four kinds of rows:
+`TODAY` (dated today, any state), `ONGOING` (earlier day, still active: last night's overnight
+visit or a visit started in the last 2 days), `OVERDUE` (started, not completed, older than 2
+days), `HISTORY` (completed or cancelled, earlier day), plus `UPCOMING` (future-dated).
 
 ### Outstanding cancellation requests (owner/admin)
 
@@ -309,3 +333,7 @@ editable by owner/admin before it is shown), never derived from `visit_notes`.
 13. Request-level work bounds produce `complete: false` / `null` counts, never partial data or zero.
 14. A stale index row (reassigned, unassigned, decided, deleted, other tenant) never returns data to
     the caller.
+15. A visit started 3, 7 or 30 days earlier and not completed is listed by staff `scope=overdue`
+    and the owner `overdue_in_progress` queue, counted on staff Today and in the dashboard counts,
+    and never on today's schedule; visits started 1–2 days earlier stay on Today (`ONGOING`) and in
+    the `in_progress` queue. Overdue reads stay inside the work budget and report unknown, not zero.
