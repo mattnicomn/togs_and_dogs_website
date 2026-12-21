@@ -1,219 +1,252 @@
-# B3/B4 Visit-Level Backend Contract (proposal)
+# B3/B4 Visit-Level Backend Contract
 
-**Status:** proposal for review, 2026-12-20. Documentation only: no source, API, IAM or Terraform change.
-**Depends on:** PR #106 (B2 visit execution and the `common/visit_links.py` contract) and PR #112 (cascade safeguards).
-**Audience:** Kiro (backend), Antigravity (web/mobile, building against mocked data), Matthew (decisions in §9).
-
----
-
-## 1. What exists today (verified in source)
-
-| Item | Current state | Source |
-|---|---|---|
-| Table | One table, `PK`/`SK`. Booking `REQ#<request_id>` / `CLIENT#<client_id>`; visit `JOB#<job_id>` / `REQ#<request_id>` | `modules/data/main.tf`, `handlers/job_handler.py` |
-| GSIs (projection ALL) | `StatusIndex` (`status`, `created_at`), `WorkerIndex` (`worker_id`, `assigned_at`), `ClientPetIndex` (`client_id`, `pet_id`) | `modules/data/main.tf` |
-| Visit records in `StatusIndex` | Yes. Job creation writes `status` and `created_at` on every visit, so visits are already indexed. The list API filters them out (`PK contains REQ#`). | `job_handler.py`, `admin_handler.py` list query |
-| Visit records in `WorkerIndex` | Only after assignment: `assignment_handler` writes `worker_id` and `assigned_at`. A Back to Approved (PR #112) removes both, so the visit leaves the staff index. | `assignment_handler.py` |
-| Admin list API | `GET /admin/requests?status=<S>` queries `StatusIndex` for bookings only. `status=ALL` is a filtered table **scan** (Limit 1000, up to 16 reads, `read_confidential_page`) that returns bookings only. | `admin_handler.py` |
-| Booking detail | `GET /admin/requests/{id}?clientId=` returns the booking plus `job_completion_summary` (`_build_job_occurrence_summary`, one read per visit). B2 adds per-visit execution state. | `admin_handler.py` |
-| Client list | `GET /client/requests` is a filtered **scan** on `client_email`. | `admin_handler.py` |
-| Tenant scoping | `build_tenant_read_filter(company_id, allow_primary_legacy=True)`: exact tag, plus absent tag for the primary tenant only. | `common/tenant_read_scope.py` |
-
-Consequence: the current web and mobile queues list bookings, then hydrate each booking's visits. That is the "download everything, then hydrate" pattern to remove for normal operation.
+**Status:** contract revision 2 (2026-12-20), updated with Matthew's product directions. The read
+contract is implemented in source in the stacked Draft PR `feat/b3-visit-read-contract` (on #112,
+which is on #106). Nothing is deployed.
+**Mock fixtures:** [`shared/fixtures/b3-visit-reads.json`](../../shared/fixtures/b3-visit-reads.json)
+(stable, sanitized; Antigravity can build against them before integration).
 
 ---
 
-## 2. Proposed contract (application source only, no new infrastructure)
+## 1. Terms (kept distinct everywhere)
 
-All new endpoints are read-only, `owner`/`admin` unless stated, tenant-scoped with the same filter as today, and paginated with the existing confidential cursor (`read_confidential_page` semantics: the cursor is built only from a returned row).
-
-### 2.1 `GET /admin/visits` (owner/admin visit queue)
-
-Query parameters:
-
-| Param | Values | Default |
+| Term | Where it lives | Values |
 |---|---|---|
-| `status` | `JOB_CREATED`, `ASSIGNED`, `COMPLETED`, `CANCELLED` (one value; the index hash key) | required |
-| `view` | `in_progress` (with `status=ASSIGNED`: started, not completed), `not_started` | none |
-| `from`, `to` | business-local dates `YYYY-MM-DD` (filter on the visit date) | none |
-| `limit` | 1–100 | 50 |
-| `cursor` | opaque string from the previous page | none |
+| **Booking status** | `REQ#` record `status` | `PENDING_REVIEW` … `APPROVED`, `ASSIGNED`, `CANCELLATION_REQUESTED`, `CANCELLED`, `COMPLETED` |
+| **Visit status** | `JOB#` record `status` | `JOB_CREATED` (legacy synonym `APPROVED`), `ASSIGNED`, `COMPLETED`, `CANCELLED` |
+| **Execution state** | derived, never stored | `NOT_STARTED`, `IN_PROGRESS` (started, not completed), `COMPLETED`, `CANCELLED`, `UNKNOWN` |
+| **Cancellation decision** | booking `cancellation_*` fields and `audit_log` | client request + owner `APPROVE` / `DENY`, per cycle (`cancellation_request_id`) |
+| **Direct cancellation** | review / bulk `CANCELLED` (#112) | one `direct_cancellation_id` per cancellation |
+| **Administrative correction** | not implemented (§7) | accidental-completion correction |
+| **Follow-up recovery** | `sync_failures` + derived state | calendar cleanup / notification retry after a committed cancellation |
 
-Access path: `StatusIndex` query on `status`, filter `begins_with(PK, 'JOB#')` plus the tenant filter, plus the optional date and execution filters.
+---
 
-Ordering: `StatusIndex` sorts by `created_at` (when the visit was created), not by visit date. The API returns each page sorted by `visit_date`, then `window_start`, then `job_id`. This is **chronological within a page only**; see §5 for the decision on true visit-date ordering across pages.
+## 2. Routing (verified in `modules/api/main.tf`)
 
-Response (sanitized example):
+API Gateway defines explicit resources. `/admin/visits`, `/admin/visits/counts`, `/staff/visits` and
+`/client/requests/{id}/visits` **do not exist**, and adding them is a Terraform change. The
+implementation therefore serves the reads as views of routed paths (all integrate with the admin
+Lambda):
+
+| Read | Routed request (works without Terraform) | Canonical path (accepted, needs a route) |
+|---|---|---|
+| Owner/admin visit queue | `GET /admin/requests?view=visits&queue=…` | `GET /admin/visits` |
+| Counts | `GET /admin/requests?view=visit_counts` | `GET /admin/visits/counts` |
+| Staff schedule | `GET /admin/requests?view=visits&scope=…` (staff role) | `GET /staff/visits` |
+| Booking summary + history + follow-ups | `GET /admin/requests/{requestId}?clientId=` (owner/admin) | same |
+| Client visits | `GET /client/requests?view=visits&request_id=` | `GET /client/requests/{id}/visits` |
+
+---
+
+## 3. Queues and ordering
+
+`queue`: `assigned` (not started), `in_progress`, `unassigned`, `completed`, `cancelled`,
+`cancellation_pending` (active visits of bookings in `CANCELLATION_REQUESTED`).
+Parameters: `from`, `to` (business-local `YYYY-MM-DD`, at most 62 days; defaults: today to today+13,
+or today−29 to today for completed/cancelled), `limit` 1–100 (default 50), `cursor`.
+
+**Ordering is global within the date range, across pages** (product direction C). No new index:
+- Each request reads every visit of the tenant in the queue's visit statuses from `StatusIndex`
+  (tenant and `JOB#` filters), keeps the range and execution-state matches, and sorts all of them by
+  (visit date, scheduled start instant, job id, request id).
+- The cursor holds only the sort key of the last returned row plus a fingerprint of the query
+  (tenant, queue or staff identity, range). A tampered or reused cursor returns 400
+  `INVALID_CURSOR`; it can only move within the caller's own result.
+- Bounds per request: 25 index reads × 200 items evaluated, 2,000 matches. If the range cannot be
+  read completely within them, the response is `complete: false`, `reason`
+  `READ_LIMIT_REACHED` / `MATCH_LIMIT_REACHED`, **no rows** and no cursor. The UI must show
+  "too much data, narrow the range", never a partial list as if complete.
+- The cost is the whole status partition, not the date range (`StatusIndex` is keyed by
+  `created_at`). History grows `COMPLETED`/`CANCELLED`; when they exceed the bounds those queues
+  report incomplete. **Infrastructure dependency** (not implemented): a GSI keyed by tenant + visit
+  date (e.g. `company_id` hash, `visit_date#start#job_id` range) with a backfill, which makes cost
+  proportional to the range.
+- Visits without `status` or `created_at` are not in `StatusIndex` and never appear (legacy data
+  limitation; job creation writes both).
+
+**Consistency:** `StatusIndex` is eventually consistent (`consistency: "EVENTUAL"` in every
+response). After a mutation, use the mutation response for the changed row and refetch the list
+after about 1–2 seconds. Pagination rules: a visit that leaves the queue between pages (e.g.
+completed) disappears; visits that did not change are never skipped or duplicated.
+
+### Visit row (owner/admin)
 
 ```json
 {
-  "visits": [
-    {
-      "job_id": "8b1e…",
-      "request_id": "req-123",
-      "client_id": "client-9",
-      "client_name": "Pat Example",
-      "pet_names": "Rex",
-      "service_type": "WALK_20MIN",
-      "visit_date": "2027-01-22",
-      "window": {"id": "MIDDAY", "start": "10:30", "end": "15:30"},
-      "status": "ASSIGNED",
-      "execution": {
-        "state": "IN_PROGRESS",
-        "started_at": "2027-01-22T15:41:00Z",
-        "start_timing": "ON_TIME",
-        "completed_at": null,
-        "completed_by": null,
-        "visit_notes": null
-      },
-      "staff": {"worker_id": "sam@example.test", "worker_name": "Sam"},
-      "parent": {
-        "status": "CANCELLATION_REQUESTED",
-        "cancellation_pending": true
-      }
-    }
-  ],
-  "next_cursor": "eyJQSyI6…",
-  "page_size": 50
+  "job_id": "job-mock-0002", "request_id": "req-mock-0001", "client_id": "client-mock-01",
+  "client_name": "Pat Example", "pet_names": "Rex", "service_type": "WALK_20MIN",
+  "visit_date": "2027-01-21",
+  "window": {"id": "MIDDAY", "kind": "window", "start_at": "2027-01-21T15:30:00Z",
+             "end_at": "2027-01-21T20:30:00Z", "known": true},
+  "status": "ASSIGNED",
+  "execution": {"state": "NOT_STARTED", "started_at": null, "start_timing": null,
+                "completed_at": null, "completed_by": null, "has_internal_notes": false,
+                "visit_notes": null},
+  "staff": {"worker_id": "staff-mock@example.test", "worker_name": "Sam Mock"},
+  "parent": {"status": "CANCELLATION_REQUESTED", "cancellation_pending": true, "known": true}
 }
 ```
 
-`execution.state` is derived, never stored: `NOT_STARTED` | `IN_PROGRESS` | `COMPLETED` | `CANCELLED` (same rules as `common/visit_execution.describe`). "In Progress" is shown without persisting a new status, per the B2 owner decision.
+Page: `{"queue", "from", "to", "consistency", "complete": true, "visits": [...], "next_cursor",
+"page_size", "total_in_range"}`. `parent.known: false` means the booking could not be verified.
 
-### 2.2 `GET /admin/visits/counts` (dashboard counts)
+### Counts
 
-Returns exact counts for the tenant:
+`GET /admin/requests?view=visit_counts&from=&to=` uses the same collector and filters as each queue:
 
 ```json
-{
-  "as_of": "2027-01-22T16:00:00Z",
-  "visits": {"not_started": 12, "in_progress": 1, "completed_today": 4, "cancelled_today": 0},
-  "bookings": {"pending_review": 3, "cancellation_requested": 1}
-}
+{"counts": {"assigned": {"count": 4, "exact": true},
+            "completed": {"count": null, "exact": false, "reason": "READ_LIMIT_REACHED"},
+            "cancellation_pending": {"count": null, "exact": false, "reason": "UNVERIFIABLE_VISIT_LINKS"}}}
 ```
 
-Source-only implementation: one paginated `StatusIndex` query per counted status with `Select=COUNT`. This is exact. Cost grows with the number of records in each status, including completed history, so `completed_today`/`cancelled_today` must use a date filter and are bounded by the same 16-read cap; on reaching the cap the field returns `null` with `"partial": true` rather than a wrong number. See §5 (counter records) if this becomes too slow.
+A `null` count is unknown. **Never display it as 0.**
 
-### 2.3 Pending cancellation queue
+### Staff schedule (staff role only)
 
-No new endpoint. `GET /admin/requests?status=CANCELLATION_REQUESTED` already queries `StatusIndex`. Add to each returned booking a compact visit summary (2.5) so the queue shows assigned or in-progress visits without per-booking calls. One booking read plus N visit reads per row, bounded by `limit`.
-
-### 2.4 Staff schedule: `GET /staff/visits`
-
-Staff see only their own visits.
-- **Active:** `WorkerIndex` query on `worker_id = <caller email>`, filter tenant and `status IN (ASSIGNED)`, optional `from`/`to`.
-- **History:** same index, `status IN (COMPLETED, CANCELLED)`.
-- `WorkerIndex` sorts by `assigned_at`, so ordering is per page by visit date (as 2.1).
-- A visit whose staff was cleared by Back to Approved leaves this index, which is correct for "active" but means a reset visit's earlier staff does not see it in history. Completed visits keep their staff identity and stay in history.
-
-### 2.5 Booking visit summary (mixed outcomes) and per-visit history
-
-Returned on booking detail and on 2.3 rows:
-
-```json
-{
-  "visit_summary": {
-    "total": 3,
-    "not_started": 0, "in_progress": 0, "completed": 1, "cancelled": 2,
-    "outcome": "PARTIALLY_COMPLETED_CANCELLED",
-    "unverifiable": 0
-  },
-  "visits": [
-    {"job_id": "a1…", "visit_date": "2027-01-20", "status": "COMPLETED",
-     "execution": {"state": "COMPLETED", "started_at": "…", "completed_at": "…",
-                   "completed_by": "sam@example.test", "visit_notes": "All good."},
-     "staff": {"worker_id": "sam@example.test", "worker_name": "Sam"}},
-    {"job_id": "a2…", "visit_date": "2027-01-21", "status": "CANCELLED", "execution": {"state": "CANCELLED"},
-     "staff": null}
-  ],
-  "cancellation_history": [
-    {"cycle_id": "3f2c…", "requested_at": "…", "decision": "DENY", "decided_at": "…", "decided_by_role": "owner"},
-    {"cycle_id": "9a71…", "requested_at": "…", "decision": "APPROVE", "decided_at": "…", "decided_by_role": "owner"},
-    {"direct_cancellation_id": "5d0e…", "at": "…", "by_role": "owner", "source": "DIRECT"}
-  ]
-}
-```
-
-- `visits` uses the `common/visit_links.py` contract, so the list matches what the guard, cascade and calendar cleanup act on.
-- `outcome` values: `ALL_COMPLETED`, `PARTIALLY_COMPLETED_CANCELLED`, `ALL_CANCELLED`, `ACTIVE`, `NO_VISITS` (legacy parent-only), `UNVERIFIABLE` (a linked visit is missing or has an unresolved tenant).
-- **C1 gap:** `cancellation_history` is built from the booking's `audit_log` entries (B1 C1 corrected: the audit log keeps both cycles). The current fields `cancellation_decision*` hold only the latest cycle. No new storage is needed; the API reads the existing audit entries. Staff emails are not exposed to clients.
-
-### 2.6 Customer per-visit history: `GET /client/requests/{id}/visits`
-
-Client sees only their own booking (existing `require_client_booking_access`), with a client projection: `visit_date`, `window`, `status`, `execution.state`, `completed_at`, `visit_notes` (if the product decision in §9 allows), staff first name only. No staff email, no internal ids beyond `job_id`.
-
-The existing `GET /client/requests` stays a scan for the booking list (§5).
+`scope`: `today` (assigned or completed today), `upcoming` (assigned, tomorrow to +14 days by
+default), `history` (completed or cancelled, last 30 days by default). Only visits whose `worker_id`
+is the caller's email, in the caller's tenant. Rows omit `client_id` and show only the staff
+member's own name. A visit reset by Back to Approved no longer carries a worker and leaves the
+schedule.
 
 ---
 
-## 3. Compatibility rules
+## 4. Booking detail extras (owner/admin)
 
-- **Legacy parent-only bookings** (no `job_ids`/`job_id`): `visits: []`, `outcome: NO_VISITS`; they never appear in `/admin/visits`.
-- **Singular legacy `job_id`**: included via `visit_links`.
-- **Untagged records**: visible only to the primary tenant (existing filter).
-- **Existing customers**: no change to `/client/requests`; the visits endpoint is additive.
-- **Current clients** (web #113, mobile builds): all endpoints are additive; nothing existing changes shape.
+Added to `GET /admin/requests/{id}?clientId=` from strongly consistent reads of the linked visits
+(`common/visit_links.py`):
 
----
+- `visit_summary`: `total`, `not_started`, `in_progress`, `completed`, `cancelled`,
+  `unknown_state`, `unverifiable`, `excluded_other_tenant`, `outcome` (`ALL_COMPLETED`,
+  `PARTIALLY_COMPLETED_CANCELLED`, `ALL_CANCELLED`, `ACTIVE`, `NO_VISITS`, `UNVERIFIABLE`).
+- `visits`: rows as above (no `parent`).
+- `cancellation_history` (see §5).
+- `follow_ups` (see §6).
 
-## 4. Acceptance criteria (mock-first for Antigravity)
-
-1. `/admin/visits?status=ASSIGNED&view=in_progress` returns only started, not completed visits of the caller's tenant; a visit of another tenant never appears, even with the same `request_id` value.
-2. A completed visit of a partially cancelled booking appears under `status=COMPLETED` with its `completed_at`, `completed_by` and notes, and its parent shows `outcome: PARTIALLY_COMPLETED_CANCELLED`.
-3. An assigned visit of a booking in `CANCELLATION_REQUESTED` appears with `parent.cancellation_pending: true`.
-4. Pagination: following `next_cursor` until null returns every matching visit exactly once; `limit` is respected; an invalid cursor returns 400; a tampered cursor never reveals another tenant's rows.
-5. Within a page, visits are ordered by `visit_date`, then `window.start`, then `job_id`.
-6. Staff calling `/staff/visits` see only their own visits; staff calling `/admin/visits` get 403.
-7. `/admin/visits/counts` equals the number of rows the queue endpoint returns for the same filters (exact), or returns `null` with `partial: true` at the read cap.
-8. A legacy parent-only booking returns `visits: []` and `outcome: NO_VISITS`.
-9. `cancellation_history` lists every cycle in order, including a DENY followed by an APPROVE, and direct cancellations.
-10. Client visit history never contains staff email, `company_id`, `audit_log` or Stripe fields.
-
-Mock fixtures: Antigravity can build against the JSON examples above. I can add them under `shared/fixtures/` with the backend implementation.
+The existing detail route still refuses a booking with a visit of another tenant (403, unchanged).
 
 ---
 
-## 5. Classification of changes
+## 5. Cancellation history: C1 is NOT closed
 
-| # | Category | Change |
+`cancellation_history` shows what the booking's `audit_log` contains and labels every relationship:
+
+| Entry | Source | `correlation` |
 |---|---|---|
-| 1 | **Application source only** | `/admin/visits`, `/admin/visits/counts` (`Select=COUNT`), `/staff/visits` (WorkerIndex), visit summary and cancellation history on booking detail, client visits endpoint, sanitized projections, shared fixtures and tests. Uses existing GSIs and the existing IAM `Query` grant on `index/*`. |
-| 2 | **IAM** | None for the read contract (`dynamodb:Query` on the table and `index/*` is already granted). The only open IAM item is `dynamodb:ConditionCheckItem` for B2 start. |
-| 3 | **Terraform / new infrastructure** | Only if true cross-page visit-date ordering or constant-cost counts are required: (a) a new GSI keyed by tenant and visit date (e.g. `TenantVisitDateIndex`: `company_id` + `visit_date#job_id`), which also needs a backfill of an attribute on existing visit records; or (b) counter records maintained transactionally on each status change. A GSI addition is a Terraform change on the live table (online, but separately approved). Not needed for the pilot volume. |
-| 4 | **Product decisions** | See §9. |
+| `REQUEST` | client request audit entry | `UNLINKED`: request entries never stored a cycle id |
+| `DECISION` | owner APPROVE/DENY entry | `LINKED` when it stores `cancellation_request_id`, else `UNLINKED` (legacy) |
+| `DIRECT_CANCELLATION` | review / bulk `CANCELLED` | `BOOKING_LEVEL_ONLY`: the id is stored on the booking, not in the entry |
+
+`gaps` lists what cannot be established (`REQUEST_ENTRIES_HAVE_NO_CYCLE_ID`,
+`LEGACY_DECISION_WITHOUT_CYCLE_ID`, `DIRECT_CANCELLATION_ID_STORED_ON_BOOKING_ONLY`,
+`AUDIT_LOG_ABSENT`, `CURRENT_STATE_WITHOUT_HISTORY`); `complete` is true only with no gaps.
+Requests are never paired with decisions by guessing. Actors and decision notes are not returned.
+**Closing C1 needs a source change** (not done): write the cycle id on request entries and the direct
+cancellation id on direct-cancellation entries going forward; historical entries stay ambiguous.
 
 ---
 
-## 6. Accidental completion correction (design only, not implemented)
+## 6. Follow-up recovery (owner-triggered)
 
-**Goal:** undo a visit marked completed by mistake, without losing what happened.
+`follow_ups`: `recorded_failures` (sanitized codes), `calendar_cleanup_pending`
+(true when a cancelled visit still holds an event, or the parent's own event remains with no
+completed visit; null when not cancelled), `notification_state`
+(`FAILURE_RECORDED` / `NO_FAILURE_RECORDED`), `recovery_available`.
 
-- **Endpoint:** `POST /admin/job/correct-completion` with `job_id`, `request_id`, `expected_completed_at` (from the record the owner is looking at) and a required `reason` (1–500 chars).
-- **Authorization:** `owner` only (open decision: also `admin`). Tenant validated on both the visit and its booking. Staff cannot call it.
-- **Eligibility:** the visit is `COMPLETED` with `completed_at == expected_completed_at`; the booking is not `CANCELLED` or `CANCELLATION_REQUESTED`; the correction is within a window (decision: e.g. 7 days) and the booking has not been paid or invoiced for that visit (W3 payment state must be checked).
-- **Write (one transaction):**
-  - Visit: status back to the pre-completion status (`ASSIGNED`); move `completed_at`, `completed_by`, `visit_notes` into an append-only `completion_corrections` list entry (with `corrected_at`, `corrected_by`, `reason`); keep `started_at` (the start really happened) unless the decision says otherwise. Conditioned on the observed status, `completed_at`, tenant and staff.
-  - Booking: decrement `completed_count` (conditioned on its observed value); if the booking had been rolled up to `COMPLETED`, return it to the status it had before the rollup.
-  - An `AUDIT#` record `VISIT_COMPLETION_CORRECTED` with before/after values.
-- **External effects:** none automatic. Completion notices already sent are not retracted; the response flags them so the owner can contact the client. The calendar event of a completed visit is kept (it was never deleted).
-- **Idempotency:** a repeat with the same `expected_completed_at` finds the visit no longer completed and returns 409 `COMPLETION_ALREADY_CORRECTED`; no second audit.
-- **Effort:** about 1–1.5 days with tests; source only (uses UpdateItem and PutItem in a transaction; no ConditionCheck).
+- `sync_failures` are append-only history; a later successful retry does not remove them. The
+  pending state is derived from stored event ids; notification delivery after a retry is not
+  derivable from the booking (claims live in separate records).
+- **Recovery vs new cancellation:** recovery is offered only when the booking status is already
+  `CANCELLED`. The UI labels it "Retry calendar and notification follow-ups" and sends the same
+  `CANCELLED` action. The backend treats it as a repeat: no booking write, audit entry or new
+  cancellation identity. The response is review `200` with `idempotent_replay: true`, or bulk
+  `failures[].code = "ALREADY_CANCELLED"` plus any follow-up codes. It is safe to repeat. A new
+  business cancellation is only possible from a non-cancelled booking.
+- No scheduled worker (direction F).
 
 ---
 
-## 7. Frontend dependencies ready now
+## 7. Client visit history (direction D)
 
-- Response shapes in §2 and acceptance criteria in §4 can be mocked immediately.
-- Display rules already in source and unchanged: derived "In Progress", business-local windows from `shared/constants/service-types.json`, start refusal codes from B2 (`shared/fixtures/visit-execution-ui-cases.json`).
-- New PR #112 codes the UI should map: `BOOKING_VISIT_IN_PROGRESS`, `BOOKING_VISIT_STATE_UNKNOWN`, `BOOKING_TRANSITION_TOO_LARGE`, `BOOKING_STATE_CHANGED`, `BOOKING_CANCELLATION_PENDING`, `BOOKING_ALREADY_CANCELLED`, `BOOKING_ALREADY_APPROVED`, `BOOKING_TRANSITION_FAILED`; plus the B2 codes `CANCELLATION_VISIT_IN_PROGRESS`, `CANCELLATION_VISIT_STATE_UNKNOWN`.
+`GET /client/requests?view=visits&request_id=` returns the client's own booking only (resolved
+client profile + tenant + client email; anything else is a non-disclosing 404), through a strict
+allowlist:
 
-## 8. Effort (backend)
+```json
+{"request_id": "req-mock-0001", "service_type": "WALK_20MIN", "pet_names": "Rex",
+ "booking_status": "CANCELLED",
+ "summary": {"total": 2, "not_started": 0, "in_progress": 0, "completed": 1, "cancelled": 1,
+             "outcome": "PARTIALLY_COMPLETED_CANCELLED"},
+ "visits": [
+   {"visit_number": 1, "visit_date": "2027-01-12",
+    "window": {"id": "MIDDAY", "start_at": "2027-01-12T15:30:00Z", "end_at": "2027-01-12T20:30:00Z"},
+    "service_type": "WALK_20MIN", "outcome": "COMPLETED",
+    "completed_at": "2027-01-12T17:00:00Z", "staff_first_name": "Sam"},
+   {"visit_number": 2, "visit_date": "2027-01-16", "window": {"id": "MIDDAY", "start_at": "…", "end_at": "…"},
+    "service_type": "WALK_20MIN", "outcome": "CANCELLED", "completed_at": null, "staff_first_name": null}
+ ]}
+```
 
-Visit queue, counts, staff schedule, summary/history, client visits, fixtures and tests: about 3–4 days, source only, after #106/#112.
+Never returned: `visit_notes` (internal by default), staff emails or ids, job ids, contact details,
+access instructions, audit actors, decision notes, tenant ids. `outcome` values: `SCHEDULED`,
+`IN_PROGRESS`, `COMPLETED`, `CANCELLED`, `UNAVAILABLE`.
 
-## 9. Decisions for Matthew
+**Future (not implemented):** an explicit `customer_visit_report` field on the visit, written by
+staff through a separate "report to customer" input at completion (max 1,000 chars, plain text,
+editable by owner/admin before it is shown), never derived from `visit_notes`.
 
-1. Is per-page chronological ordering acceptable for the pilot, or is true cross-page visit-date ordering required (needs a new GSI, Terraform)?
-2. Should clients see staff names and completion notes in their visit history?
-3. Accidental-completion correction: owner only, or owner and admin? Correction window? Keep `started_at`?
-4. Should Back to Approved through review continue to send no customer email (current #112 behaviour) for all workflow types?
+---
+
+## 8. Back to Approved and repeat APPROVED (directions A, B; implemented in #112)
+
+- A reset clears the booking's and each reset visit's assignment; completed visits keep staff
+  history; cancelled visits are untouched; in-progress refuses. No customer approval email and no
+  job-creation call. The audit entry is kept.
+- A repeat APPROVED on an approved booking is refused (`BOOKING_ALREADY_APPROVED`, review 409;
+  bulk per-record) with no write, job, notice, calendar action or audit.
+
+---
+
+## 9. Accidental completion correction (design only, direction E)
+
+- `POST /admin/job/correct-completion` (needs a new API Gateway route, Terraform) with `job_id`,
+  `request_id`, `expected_completed_at`, `reason` (required, 1–500 chars).
+- **Owner only.** Tenant validated on visit and booking. **24-hour window** from `completed_at`.
+- Eligible only if the visit is `COMPLETED` with `completed_at == expected_completed_at`, the booking
+  is not `CANCELLED`/`CANCELLATION_REQUESTED`, and no payment or settlement references the visit.
+- One transaction (Update operands only): visit back to `ASSIGNED`; `started_at`/`start_timing`
+  kept when it was legitimately started; `completed_at`, `completed_by`, `visit_notes` moved into an
+  append-only `completion_corrections` entry with `corrected_at`, `corrected_by`, `reason`;
+  conditions on observed status, `completed_at`, tenant and staff. Booking `completed_count`
+  decremented (conditioned) and a `COMPLETED` rollup returned to its prior status. An audit record
+  `VISIT_COMPLETION_CORRECTED`.
+- External effects: none automatic; sent completion notices are not retracted (the response flags
+  them); calendar events are unchanged.
+- Repeat returns 409 `COMPLETION_ALREADY_CORRECTED` with no second audit.
+
+---
+
+## 10. Classification
+
+| Category | Items |
+|---|---|
+| Application source only (implemented, stacked PR) | queues, counts, staff schedule, booking summary/history/follow-ups, client visits, served on routed paths |
+| IAM | none for reads; `dynamodb:ConditionCheckItem` remains required for B2 start (#106) |
+| Terraform / infrastructure (not done) | canonical API routes; correction route; tenant + visit-date GSI with backfill for unbounded history |
+| Product decisions | customer visit report field wording and editing; future correction approvals beyond owner |
+
+## 11. Acceptance criteria (tested in the source PR)
+
+1. Global chronological order across pages, with duplicate dates, window ties, other tenants
+   interleaved and empty filtered index pages.
+2. Invalid, tampered and cross-query cursors return 400; no cross-tenant rows.
+3. A visit changing status mid-pagination disappears; no other visit is skipped or duplicated.
+4. Read or match bounds give `complete: false`, no rows, `null` counts.
+5. Counts equal the queue totals for the same filters.
+6. Pending-cancellation visits show `parent.cancellation_pending: true`.
+7. Staff see only their own tenant's visits assigned to them; staff cannot read counts.
+8. Mixed-outcome, legacy singular/plural, missing and malformed links give honest outcomes.
+9. Cancellation history labels unlinked relationships and reports gaps.
+10. Client responses contain only the allowlisted fields; other clients, tenants and malformed ids get 404.
