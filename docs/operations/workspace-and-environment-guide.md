@@ -50,6 +50,26 @@ checks every session runs before acting. Documentation only. This guide authoriz
   with `git worktree move` (no force), when it is clean, matches its pushed head and the destination
   is unused.
 
+### Mutation testing isolation
+
+Mutation testing rewrites source files. In December 2026 an interrupted local run left mutation
+fragments in an uncommitted file of an active PR worktree (`.worktrees\b2-visit`, PR #106): a tenant
+pin was removed and a link pin was replaced by `if False:`. Nothing was committed or pushed; the
+file was restored from the committed head and the damaged copy is preserved under the recovery
+location above. Rules:
+
+- Never run mutation testing in an active feature, integration or release worktree, or in the
+  primary checkout.
+- Use one dedicated, disposable, detached checkout per session
+  (`.worktrees\mutation-<session>` at an explicit SHA), removed after the session.
+- One mutation session at a time. A lock file records the session; a second session is rejected
+  while it exists, and the process list is checked before any relaunch.
+- Record SHA-256 of every source file the session may touch before it starts, and compare after it
+  ends. Do not rely on a `finally` block alone: after any interruption, compare hashes and
+  `git status --porcelain` against the committed head before using or reporting results.
+- Report results only after restoration is confirmed (hashes match and the checkout is clean).
+- Before committing in any worktree, `git status` and `git diff` must show only the intended files.
+
 ### Generated files that must never be committed
 
 - Root `.gitignore` ignores `/.worktrees/` and generated Terraform plan-output captures
