@@ -50,6 +50,8 @@ MAX_QUERY_CALLS = 30
 MAX_ITEMS_EVALUATED = 6000
 MAX_GET_ITEMS = 400
 # A started, not completed visit stays on the staff Today list for this many earlier days.
+# Older unfinished visits are OVERDUE: staff scope=overdue, admin queue=overdue_in_progress,
+# a Today indicator and a dashboard count. No date bound; the read budget still applies.
 IN_PROGRESS_LOOKBACK_DAYS = 2
 
 QUEUES = {
@@ -64,8 +66,10 @@ STAFF_SCOPES = {
     'today': (('ASSIGNED', 'COMPLETED'), ('NOT_STARTED', 'IN_PROGRESS', 'COMPLETED')),
     'upcoming': (('ASSIGNED',), ('NOT_STARTED', 'IN_PROGRESS')),
     'history': (('COMPLETED', 'CANCELLED', 'ASSIGNED'), ('COMPLETED', 'CANCELLED')),
+    'overdue': (('ASSIGNED',), ('IN_PROGRESS',)),
 }
 COUNT_QUEUES = ('unassigned', 'assigned', 'in_progress', 'completed', 'cancelled')
+OVERDUE_QUEUE = 'overdue_in_progress'
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 
@@ -308,6 +312,27 @@ def _staff_today_keep(job, today, now):
         sched = _schedule(job)
         return bool(sched) and sched['end'] > now      # still inside an overnight window
     return False
+
+
+def is_overdue(job, today):
+    """Started, not completed, and dated before the Today carry-over window (any age)."""
+    d = vx.visit_date(job)
+    return (execution_state(job) == 'IN_PROGRESS' and d is not None
+            and d < today - timedelta(days=IN_PROGRESS_LOOKBACK_DAYS))
+
+
+def staff_category(job, today):
+    """How a staff row relates to the business day."""
+    d = vx.visit_date(job)
+    if d is not None and d == today:
+        return 'TODAY'
+    if execution_state(job) in ('COMPLETED', 'CANCELLED'):
+        return 'HISTORY'
+    if d is None:
+        return 'UNKNOWN'
+    if d > today:
+        return 'UPCOMING'
+    return 'OVERDUE' if is_overdue(job, today) else 'ONGOING'
 
 
 def _staff_history_keep(job, start, end):
@@ -593,15 +618,34 @@ def _incomplete_body(reason, extra=None):
 
 def admin_visits(table, company_id, params):
     queue = params.get('queue') or 'assigned'
-    if queue not in QUEUES and queue != 'cancellation_pending':
+    if queue not in QUEUES and queue not in ('cancellation_pending', OVERDUE_QUEUE):
         raise ReadError(400, 'INVALID_QUEUE', "Unknown queue")
-    back, fwd = (29, 0) if queue in ('completed', 'cancelled') else (0, 13)
-    start, end = resolve_range(params, back, fwd)
     limit = _limit(params)
+    budget = ReadBudget(table)
+    if queue == OVERDUE_QUEUE:
+        # Every unfinished visit dated before the in_progress window, oldest first. Not date-ranged.
+        today = business_today()
+        fp = _fingerprint(['admin', company_id, queue, today.isoformat()])
+        after = decode_cursor(params.get('cursor'), fp)
+        meta = {"queue": queue, "from": None,
+                "to": (today - timedelta(days=IN_PROGRESS_LOOKBACK_DAYS + 1)).isoformat(),
+                "consistency": "EVENTUAL"}
+        keep = lambda j: is_overdue(j, today)
+        try:
+            rows = collect_visits(budget, company_id, QUEUES['in_progress'][0], keep)
+            page, nxt = _page(budget, rows, fp, after, limit, company_id, keep)
+            cache = {}
+            visits = [project_admin_visit(j, _parent_view(budget, j, company_id, cache)) for j in page]
+        except Incomplete as inc:
+            return _incomplete_body(inc.reason, dict(meta, work=budget.stats()))
+        return dict(meta, complete=True, visits=visits, next_cursor=nxt, page_size=limit,
+                    total_in_range=len(rows), work=budget.stats())
+    back, fwd = (29, 0) if queue in ('completed', 'cancelled') else (
+        (IN_PROGRESS_LOOKBACK_DAYS, 13) if queue == 'in_progress' else (0, 13))
+    start, end = resolve_range(params, back, fwd)
     fp = _fingerprint(['admin', company_id, queue, start.isoformat(), end.isoformat()])
     after = decode_cursor(params.get('cursor'), fp)
     meta = {"queue": queue, "from": start.isoformat(), "to": end.isoformat(), "consistency": "EVENTUAL"}
-    budget = ReadBudget(table)
     try:
         if queue == 'cancellation_pending':
             rows, unverifiable = _pending_visits(budget, company_id, start, end)
@@ -697,15 +741,25 @@ def admin_counts(table, company_id, params):
     """Counts for the dashboard. One request-level budget; each status partition is read once and
     shared by every count that needs it. An unknown count is null, never zero."""
     start, end = resolve_range(params, 0, 13)
+    today = business_today()
     budget = ReadBudget(table)
     counts = {}
     for queue in COUNT_QUEUES:
+        # in_progress defaults to the same carry-over window as its queue (from today - 2 days).
+        q_start = (min(start, today - timedelta(days=IN_PROGRESS_LOOKBACK_DAYS))
+                   if queue == 'in_progress' and params.get('from') is None else start)
         try:
             counts[queue] = {"count": len(collect_visits(budget, company_id, QUEUES[queue][0],
-                                                         queue_predicate(queue, start, end))),
+                                                         queue_predicate(queue, q_start, end))),
                              "exact": True}
         except Incomplete as inc:
             counts[queue] = {"count": None, "exact": False, "reason": inc.reason}
+    try:
+        counts[OVERDUE_QUEUE] = {"count": len(collect_visits(budget, company_id, QUEUES['in_progress'][0],
+                                                             lambda j: is_overdue(j, today))),
+                                 "exact": True}
+    except Incomplete as inc:
+        counts[OVERDUE_QUEUE] = {"count": None, "exact": False, "reason": inc.reason}
     try:
         bookings = _pending_bookings(budget, company_id)
         counts['cancellation_requests'] = {"count": len(bookings), "exact": True}
@@ -730,10 +784,15 @@ def admin_counts(table, company_id, params):
 def staff_visits(table, company_id, worker, params):
     scope = params.get('scope') or 'today'
     if scope not in STAFF_SCOPES:
-        raise ReadError(400, 'INVALID_SCOPE', "scope must be today, upcoming or history")
+        raise ReadError(400, 'INVALID_SCOPE', "scope must be today, upcoming, overdue or history")
     today = business_today()
     now = vx.utc_now()
-    if scope == 'today':
+    overdue_keep = lambda j: is_overdue(j, today)
+    if scope == 'overdue':
+        start = None
+        end = today - timedelta(days=IN_PROGRESS_LOOKBACK_DAYS + 1)
+        keep = overdue_keep
+    elif scope == 'today':
         start = today - timedelta(days=IN_PROGRESS_LOOKBACK_DAYS)
         end = today
         keep = lambda j: _staff_today_keep(j, today, now)
@@ -749,14 +808,19 @@ def staff_visits(table, company_id, worker, params):
         start, end = resolve_range(params, 30, 0)
         keep = lambda j: _staff_history_keep(j, start, end)
     limit = _limit(params)
-    fp = _fingerprint(['staff', company_id, worker, scope, start.isoformat(), end.isoformat(),
-                       today.isoformat() if scope == 'today' else ''])
+    s_iso = start.isoformat() if start else None
+    fp = _fingerprint(['staff', company_id, worker, scope, s_iso, end.isoformat(),
+                       today.isoformat() if scope in ('today', 'overdue') else ''])
     after = decode_cursor(params.get('cursor'), fp)
-    meta = {"scope": scope, "from": start.isoformat(), "to": end.isoformat(), "consistency": "EVENTUAL"}
+    meta = {"scope": scope, "from": s_iso, "to": end.isoformat(), "consistency": "EVENTUAL"}
     budget = ReadBudget(table)
+
+    def mine(j):
+        return str(j.get('worker_id') or '').strip().lower() == worker
+
     try:
         def staff_keep(j):
-            return str(j.get('worker_id') or '').strip().lower() == worker and keep(j)
+            return mine(j) and keep(j)
         rows = collect_visits(budget, company_id, STAFF_SCOPES[scope][0], staff_keep)
         page, nxt = _page(budget, rows, fp, after, limit, company_id, keep, worker=worker)
         cache = {}
@@ -767,11 +831,25 @@ def staff_visits(table, company_id, worker, params):
             actions = {"can_start": d['can_start'], "can_complete": d['can_complete'],
                        "start_blocked_reason": d['start_blocked_reason'],
                        "start_deadline_at": d['start_deadline_at']}
-            visits.append(project_staff_visit(j, parent, actions))
+            row = project_staff_visit(j, parent, actions)
+            row["category"] = staff_category(j, today)
+            visits.append(row)
     except Incomplete as inc:
         return _incomplete_body(inc.reason, dict(meta, work=budget.stats()))
-    return dict(meta, complete=True, visits=visits, next_cursor=nxt, page_size=limit,
+    body = dict(meta, complete=True, visits=visits, next_cursor=nxt, page_size=limit,
                 total_in_range=len(rows), work=budget.stats())
+    if scope == 'today':
+        # Attention indicator for the caller's own older unfinished visits (scope=overdue lists them).
+        # Shares the cached ASSIGNED partition; each candidate is re-verified like a returned row.
+        try:
+            cands = collect_visits(budget, company_id, STAFF_SCOPES['overdue'][0],
+                                   lambda j: mine(j) and overdue_keep(j))
+            n = len(_verify_rows(budget, cands, company_id, overdue_keep, worker=worker))
+            body["overdue_in_progress"] = {"count": n, "exact": True}
+        except Incomplete as inc:
+            body["overdue_in_progress"] = {"count": None, "exact": False, "reason": inc.reason}
+        body["work"] = budget.stats()
+    return body
 
 
 def is_visit_read(path, params):
