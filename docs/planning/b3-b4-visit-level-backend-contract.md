@@ -1,6 +1,6 @@
 # B3/B4 Visit-Level Backend Contract
 
-**Status:** contract revision 2 (2026-12-20), updated with Matthew's product directions. The read
+**Status:** contract revision 3 (2026-12-21; revision 2 2026-12-20), updated with Matthew's product directions. The read
 contract is implemented in source in the stacked Draft PR `feat/b3-visit-read-contract` (on #112,
 which is on #106). Nothing is deployed.
 **Mock fixtures:** [`shared/fixtures/b3-visit-reads.json`](../../shared/fixtures/b3-visit-reads.json)
@@ -33,6 +33,7 @@ Lambda):
 |---|---|---|
 | Owner/admin visit queue | `GET /admin/requests?view=visits&queue=…` | `GET /admin/visits` |
 | Counts | `GET /admin/requests?view=visit_counts` | `GET /admin/visits/counts` |
+| Outstanding cancellation requests (one row per decision) | `GET /admin/requests?view=cancellation_requests` | none yet |
 | Staff schedule | `GET /admin/requests?view=visits&scope=…` (staff role) | `GET /staff/visits` |
 | Booking summary + history + follow-ups | `GET /admin/requests/{requestId}?clientId=` (owner/admin) | same |
 | Client visits | `GET /client/requests?view=visits&request_id=` | `GET /client/requests/{id}/visits` |
@@ -53,10 +54,19 @@ or today−29 to today for completed/cancelled), `limit` 1–100 (default 50), `
 - The cursor holds only the sort key of the last returned row plus a fingerprint of the query
   (tenant, queue or staff identity, range). A tampered or reused cursor returns 400
   `INVALID_CURSOR`; it can only move within the caller's own result.
-- Bounds per request: 25 index reads × 200 items evaluated, 2,000 matches. If the range cannot be
-  read completely within them, the response is `complete: false`, `reason`
-  `READ_LIMIT_REACHED` / `MATCH_LIMIT_REACHED`, **no rows** and no cursor. The UI must show
-  "too much data, narrow the range", never a partial list as if complete.
+- **Request-level work budget** (one per HTTP request, shared by every list or count in it):
+  at most 30 index query calls, 6,000 items evaluated by those queries (200 per call), 400 GetItem
+  calls (row verification and booking hydration), 2,000 matches held in memory. Each status
+  partition is read at most once per request, so dashboard counts that share a status (for
+  example `assigned`, `in_progress`, `completed` all read `ASSIGNED`) do not repeat it. Every
+  response includes `work: {query_calls, items_evaluated, get_items}`.
+- If any bound is reached, the response is `complete: false`, `reason` `READ_LIMIT_REACHED` /
+  `MATCH_LIMIT_REACHED` / `GET_LIMIT_REACHED`, **no rows** and no cursor; counts are `null`. The
+  UI must show "too much data, narrow the range", never a partial list as if complete.
+- Worst case per request: list = 30 queries + (page size + distinct parents) GetItems ≤ 30 + 200;
+  counts = 30 queries + one strong GetItem per linked visit of each pending request (≤ 400);
+  staff schedule = 30 queries + ≤ 200 GetItems; cancellation requests = 30 queries + (page size ×
+  (1 + linked visits)) GetItems ≤ 400. Each query reads ≤ 1 MB.
 - The cost is the whole status partition, not the date range (`StatusIndex` is keyed by
   `created_at`). History grows `COMPLETED`/`CANCELLED`; when they exceed the bounds those queues
   report incomplete. **Infrastructure dependency** (not implemented): a GSI keyed by tenant + visit
@@ -64,6 +74,12 @@ or today−29 to today for completed/cancelled), `limit` 1–100 (default 50), `
   proportional to the range.
 - Visits without `status` or `created_at` are not in `StatusIndex` and never appear (legacy data
   limitation; job creation writes both).
+
+**Row verification:** every row a list returns is re-read from the base table with a strongly
+consistent GetItem and must still match the list's filter (status, execution state, range) and
+tenant; staff rows must still be assigned to the caller. A stale index entry (reassigned,
+unassigned, decided, deleted, other tenant) is dropped, so internal notes never reach a previous
+worker. Counts are computed from the index and are eventually consistent.
 
 **Consistency:** `StatusIndex` is eventually consistent (`consistency: "EVENTUAL"` in every
 response). After a mutation, use the mutation response for the changed row and refetch the list
@@ -98,18 +114,54 @@ Page: `{"queue", "from", "to", "consistency", "complete": true, "visits": [...],
 ```json
 {"counts": {"assigned": {"count": 4, "exact": true},
             "completed": {"count": null, "exact": false, "reason": "READ_LIMIT_REACHED"},
-            "cancellation_pending": {"count": null, "exact": false, "reason": "UNVERIFIABLE_VISIT_LINKS"}}}
+            "cancellation_requests": {"count": 2, "exact": true},
+            "cancellation_pending_visits": {"count": null, "exact": false, "reason": "UNVERIFIABLE_VISIT_LINKS"}}}
 ```
+
+`cancellation_requests` counts **owner decisions** (bookings in `CANCELLATION_REQUESTED`, not
+date-filtered). `cancellation_pending_visits` counts **affected active visits** in the date range.
+The `cancellation_pending` visit queue lists the affected visits.
 
 A `null` count is unknown. **Never display it as 0.**
 
 ### Staff schedule (staff role only)
 
-`scope`: `today` (assigned or completed today), `upcoming` (assigned, tomorrow to +14 days by
-default), `history` (completed or cancelled, last 30 days by default). Only visits whose `worker_id`
+`scope`:
+- `today`: the business date's visits (assigned or completed); **an overnight visit from yesterday
+  that has not started and is still inside its window** (shown until its window end, matching the
+  B2 start deadline); and **any started, not completed visit from the last 2 days**, so a visit
+  started before midnight stays reachable until completed. Each row carries
+  `actions: {can_start, can_complete, start_blocked_reason, start_deadline_at}` from the B2 rules
+  (display only; the start and complete endpoints re-check).
+- `upcoming`: assigned, not started or in progress, tomorrow to +14 days by default. Never
+  cancelled or completed rows.
+- `history`: completed or cancelled visits whose **visit date or outcome date** is in the range
+  (default last 30 days to today). The outcome date is the business date of `completed_at`, or of
+  the visit's `updated_at` for a cancellation, so a future-dated visit cancelled today or completed
+  early (legacy) is found. Ordered by visit date. Only visits whose `worker_id`
 is the caller's email, in the caller's tenant. Rows omit `client_id` and show only the staff
 member's own name. A visit reset by Back to Approved no longer carries a worker and leaves the
 schedule.
+
+### Outstanding cancellation requests (owner/admin)
+
+`GET /admin/requests?view=cancellation_requests&limit=&cursor=` returns **one row per pending
+decision** (booking in `CANCELLATION_REQUESTED`), oldest request first, never date-filtered and
+never hidden because no active visit remains:
+
+```json
+{"complete": true, "total_outstanding": 2, "next_cursor": null, "consistency": "EVENTUAL",
+ "requests": [
+  {"request_id": "req-mock-0007", "client_name": "Pat Example", "status": "CANCELLATION_REQUESTED",
+   "cancellation_request_id": "cyc-mock-7", "requested_at": "2027-01-18T15:00:00Z",
+   "visit_summary": {"total": 1, "completed": 1, "outcome": "ALL_COMPLETED", "...": "..."},
+   "affected_visits": [], "attention": ["NO_ACTIVE_VISITS_REMAIN"]}]}
+```
+
+`attention` values: `NO_ACTIVE_VISITS_REMAIN`, `NO_LINKED_VISITS` (legacy parent-only),
+`VISIT_LINKS_UNVERIFIABLE`, `VISIT_IN_PROGRESS`. One request covering several visits is one row
+with several `affected_visits`. A request decided since the index entry was written is dropped
+after a strongly consistent re-read.
 
 ---
 
@@ -244,9 +296,16 @@ editable by owner/admin before it is shown), never derived from `visit_notes`.
 2. Invalid, tampered and cross-query cursors return 400; no cross-tenant rows.
 3. A visit changing status mid-pagination disappears; no other visit is skipped or duplicated.
 4. Read or match bounds give `complete: false`, no rows, `null` counts.
-5. Counts equal the queue totals for the same filters.
+5. Counts equal the queue totals for the same filters; each status partition is read once per request.
 6. Pending-cancellation visits show `parent.cancellation_pending: true`.
 7. Staff see only their own tenant's visits assigned to them; staff cannot read counts.
 8. Mixed-outcome, legacy singular/plural, missing and malformed links give honest outcomes.
 9. Cancellation history labels unlinked relationships and reports gaps.
 10. Client responses contain only the allowlisted fields; other clients, tenants and malformed ids get 404.
+11. Staff Today keeps overnight visits through their window across midnight and both DST changes, and
+    started visits until completed; staff History finds future-dated outcomes.
+12. Every outstanding cancellation request is listed once, including requests with no active visits,
+    no linked visits or unverifiable links.
+13. Request-level work bounds produce `complete: false` / `null` counts, never partial data or zero.
+14. A stale index row (reassigned, unassigned, decided, deleted, other tenant) never returns data to
+    the caller.
