@@ -24,8 +24,9 @@ Before recommending or making any changes, every Kiro session must:
    - Working-tree status
    - Stash status
    - Workspace identity per `docs/operations/workspace-and-environment-guide.md` §C: origin,
-     git common dir `C:/USMISSIONHERO/products/petcare-hero/.git`, worktree path (never under
-     `%TEMP%`, the Desktop or OneDrive), agent scope and intended environment
+     git common dir `<PETCARE_REPO_ROOT>/.git` (from the owner's private workstation mapping),
+     worktree path (never under `%TEMP%`, `%USERPROFILE%\Desktop` or OneDrive), agent scope and
+     intended environment
 
 3. Use repository documents as authoritative over remembered chat context.
 

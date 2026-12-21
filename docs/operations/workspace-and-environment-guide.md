@@ -10,6 +10,19 @@ checks every session runs before acting. Documentation only. This guide authoriz
 
 ## A. Workspace management
 
+### Path placeholders
+
+This public guide uses placeholders instead of workstation paths. The owner keeps the actual
+mapping for each workstation in a private local record outside this repository; an agent that does
+not have the mapping asks the owner before creating or using a worktree.
+
+| Placeholder | Meaning |
+|---|---|
+| `<PETCARE_REPO_ROOT>` | The primary checkout of this repository (owns the git common dir) |
+| `<WORKTREE_ROOT>` | The durable folder for externally registered worktrees (outside the primary checkout) |
+| `<RELEASE_ARTIFACT_ROOT>` | The private folder for recovered or preserved local artifacts |
+| `%USERPROFILE%`, `%TEMP%` | The Windows user profile and temporary folders |
+
 ### Authoritative repository
 
 - **GitHub:** `mattnicomn/togs_and_dogs_website` (public). It is the only source of truth for
@@ -20,8 +33,8 @@ checks every session runs before acting. Documentation only. This guide authoriz
 
 ### Primary checkout vs linked worktrees
 
-- **Primary checkout:** `C:\USMISSIONHERO\products\petcare-hero`. It owns the git common dir
-  (`C:\USMISSIONHERO\products\petcare-hero\.git`). Keep it on local `main`, fast-forwarded to
+- **Primary checkout:** `<PETCARE_REPO_ROOT>`. It owns the git common dir
+  (`<PETCARE_REPO_ROOT>\.git`). Keep it on local `main`, fast-forwarded to
   `origin/main`, with no tracked changes. Do not develop in it.
 - **Linked worktrees:** every task branch gets its own worktree registered against the primary
   checkout's common dir (`git worktree add`). A linked worktree shares objects and refs with the
@@ -31,19 +44,19 @@ checks every session runs before acting. Documentation only. This guide authoriz
 
 | Agent / use | Location | Notes |
 |---|---|---|
-| Kiro task branches (docs, backend, PR work) | `C:\USMISSIONHERO\products\petcare-hero\.worktrees\<task>` | Ignored by the root `/.worktrees/` rule. One worktree per branch. |
-| Antigravity (frontend/mobile investigation and implementation) | `C:\USMISSIONHERO\worktrees\<name>` (for example `C:\USMISSIONHERO\worktrees\petcare-ag-phase1`) | External registered worktree of the same common dir. Pin to an explicit SHA or branch. |
-| Primary checkout | `C:\USMISSIONHERO\products\petcare-hero` | `main` only; reference copy for `mobile\node_modules`. |
-| Recovered or preserved local artifacts | `C:\Users\mattn\release-artifacts\petcare-hero\` | Outside OneDrive and outside any repo. Never committed. |
+| Kiro task branches (docs, backend, PR work) | `<PETCARE_REPO_ROOT>\.worktrees\<task>` | Ignored by the root `/.worktrees/` rule. One worktree per branch. |
+| Antigravity (frontend/mobile investigation and implementation) | `<WORKTREE_ROOT>\<name>` | External registered worktree of the same common dir. Pin to an explicit SHA or branch. |
+| Primary checkout | `<PETCARE_REPO_ROOT>` | `main` only; reference copy for `mobile\node_modules`. |
+| Recovered or preserved local artifacts | `<RELEASE_ARTIFACT_ROOT>` | Outside OneDrive and outside any repo. Never committed. |
 
 ### Prohibited locations
 
-- **No worktrees, clones or working copies under `%TEMP%`** (`C:\Users\mattn\AppData\Local\Temp`).
+- **No worktrees, clones or working copies under `%TEMP%`.**
   Temp cleanup has already removed the tracked files of many registered TEMP worktrees, leaving
   their commits intact but their working trees empty. `%TEMP%` is acceptable only for disposable
   command output files.
 - **No PetCare Hero work under the Desktop or any OneDrive-synced folder**
-  (`C:\Users\mattn\OneDrive\Desktop`, `...\OneDrive\...`). The Desktop folder is not the
+  (`%USERPROFILE%\Desktop`, `%USERPROFILE%\OneDrive\...`). The Desktop folder is not the
   repository; a git repository initialized there has no remote and no commits and must not be
   treated as PetCare Hero.
 - Do not move, delete or prune existing worktrees as part of normal work. Relocate a worktree only
@@ -122,12 +135,12 @@ Record each answer in the session before acting. Stop and report if any check fa
 1. **Repository identity:** `git remote get-url origin` resolves to
    `mattnicomn/togs_and_dogs_website` (report it with credentials stripped).
 2. **Common dir:** `git rev-parse --path-format=absolute --git-common-dir` equals
-   `C:/USMISSIONHERO/products/petcare-hero/.git`.
+   `<PETCARE_REPO_ROOT>/.git` as given in the owner's private workstation mapping, and
+   `git worktree list` run there lists the current folder.
 3. **Worktree path and branch:** `git rev-parse --show-toplevel`, `git branch --show-current` (or
    detached HEAD SHA). The path must be the primary checkout, a `.worktrees\<task>` folder under it,
-   or a registered external worktree under `C:\USMISSIONHERO\worktrees\` (for example
-   `C:\USMISSIONHERO\worktrees\petcare-ag-phase1`). It must not be under `%TEMP%`, the Desktop or
-   OneDrive.
+   or a registered external worktree under `<WORKTREE_ROOT>`. It must not be under `%TEMP%`,
+   `%USERPROFILE%\Desktop` or any OneDrive folder.
 4. **Upstream and tree state:** `git fetch`; upstream branch and ahead/behind against it;
    `origin/main` SHA; `git status --porcelain` (tracked and untracked); stash list.
 5. **Agent scope:** which role this session plays (see

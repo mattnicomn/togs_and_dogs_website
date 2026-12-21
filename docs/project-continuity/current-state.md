@@ -1,7 +1,7 @@
 # Current Project State
 
 **2026-12-17 Workspace and environment remediation (docs only, no production change):**
-- **Workspaces:** the primary checkout is `C:\USMISSIONHERO\products\petcare-hero` (on `main`). Task worktrees live under its `.worktrees\` or under `C:\USMISSIONHERO\worktrees\`. No worktrees under `%TEMP%`, the Desktop or OneDrive.
+- **Workspaces:** the primary checkout is `<PETCARE_REPO_ROOT>` (on `main`). Task worktrees live under its `.worktrees\` or under `<WORKTREE_ROOT>`. No worktrees under `%TEMP%`, `%USERPROFILE%\Desktop` or OneDrive. Placeholders are defined in [workspace-and-environment-guide.md](../operations/workspace-and-environment-guide.md) §A.
 - **Environments:** the legacy account named `usmissionhero-pet-sitting-app-dev` is **live production**; no PetCare Hero dev account exists; the destination production account is deployed and dormant, and the migration is paused.
 - **Startup checklist and mapping:** [workspace-and-environment-guide.md](../operations/workspace-and-environment-guide.md).
 - **Still outstanding:** the continuity pass for 2026-11-20 to 2026-12-15 (R1/R2 coordinated release, B1A/B1B merges, mobile builds) is recorded only in the owner's local release record; see the [December 11 checkpoint §13](december-11-delivery-checkpoint.md).

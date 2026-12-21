@@ -148,7 +148,7 @@ Before integrating remote or mobile-originated work:
 
 1. Read `docs/project-continuity/current-state.md`
 2. Read `docs/project-continuity/guardrails.md`
-3. Run the session startup checklist in [`docs/operations/workspace-and-environment-guide.md`](../operations/workspace-and-environment-guide.md) §C (repository identity, common dir, worktree path and branch, upstream and tree state, agent scope, intended environment). Work only in the primary checkout, a `.worktrees\<task>` worktree under it, or a registered worktree under `C:\USMISSIONHERO\worktrees\`; never under `%TEMP%`, the Desktop or OneDrive.
+3. Run the session startup checklist in [`docs/operations/workspace-and-environment-guide.md`](../operations/workspace-and-environment-guide.md) §C (repository identity, common dir, worktree path and branch, upstream and tree state, agent scope, intended environment). Work only in the primary checkout (`<PETCARE_REPO_ROOT>`), a `.worktrees\<task>` worktree under it, or a registered worktree under `<WORKTREE_ROOT>`; never under `%TEMP%`, `%USERPROFILE%\Desktop` or OneDrive.
 4. Confirm understanding of blockers and next actions
 5. Ask clarifying questions before proceeding
 

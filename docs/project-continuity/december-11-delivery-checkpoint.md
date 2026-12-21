@@ -573,7 +573,7 @@ at all; exit codes always report -1).
    [release-notes index](../release-notes/index.md), then this file.
 2. `git fetch`; record `origin/main`, branch, worktree status, stash list. Run the workspace and
    environment checks in [`workspace-and-environment-guide.md`](../operations/workspace-and-environment-guide.md)
-   §C; new worktrees go under `.worktrees\` or `C:\USMISSIONHERO\worktrees\`, never `%TEMP%`.
+   §C; new worktrees go under `.worktrees\` or `<WORKTREE_ROOT>`, never `%TEMP%`.
 3. `gh pr view` each PR in §2; compare heads with this file; report any drift before acting.
 4. State: latest production milestone, current batch, next action, gates.
 5. Confirm the owner's latest approval text and its exact scope. Infer nothing beyond it.
