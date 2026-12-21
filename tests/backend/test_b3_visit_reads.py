@@ -112,7 +112,8 @@ def keys(rows):
 
 def test_queue_is_globally_chronological_across_pages_with_ties_and_interleaved_tenants(env, monkeypatch):
     monkeypatch.setattr(vr, 'QUERY_PAGE_LIMIT', 1)            # forces many (often empty) filtered reads
-    monkeypatch.setattr(vr, 'MAX_INDEX_READS', 400)
+    monkeypatch.setattr(vr, 'MAX_QUERY_CALLS', 400)
+    monkeypatch.setattr(vr, 'MAX_GET_ITEMS', 4000)
     # Created in reverse date order, so index (created_at) order differs from visit order.
     env.booking('r1', jobs=[('j9', 'ASSIGNED', '2027-01-25'), ('j8', 'ASSIGNED', '2027-01-22', {'window': 'EVENING'}),
                             ('j7', 'ASSIGNED', '2027-01-22', {'window': 'MORNING'}),
@@ -162,7 +163,7 @@ def test_cursor_from_another_query_is_rejected(env):
 def test_incomplete_read_returns_no_rows_and_unknown_counts(env, monkeypatch):
     env.booking('r1', jobs=[(f'j{i}', 'ASSIGNED', '2027-01-21') for i in range(5)])
     monkeypatch.setattr(vr, 'QUERY_PAGE_LIMIT', 1)
-    monkeypatch.setattr(vr, 'MAX_INDEX_READS', 2)
+    monkeypatch.setattr(vr, 'MAX_QUERY_CALLS', 2)
     code, body = env.get('/admin/requests', {'view': 'visits', 'queue': 'assigned'})
     assert code == 200 and body['complete'] is False and body['visits'] == []
     assert body['reason'] == 'READ_LIMIT_REACHED' and body['next_cursor'] is None
@@ -211,7 +212,8 @@ def test_owner_queues_and_matching_counts(env, queue, expected):
     rows, _ = all_pages(env, dict({'view': 'visits', 'queue': queue}, **rng))
     assert [r['job_id'] for r in rows] == expected
     _, counts = env.get('/admin/requests', dict({'view': 'visit_counts'}, **rng))
-    assert counts['counts'][queue] == {'count': len(expected), 'exact': True}
+    key = 'cancellation_pending_visits' if queue == 'cancellation_pending' else queue
+    assert counts['counts'][key] == {'count': len(expected), 'exact': True}
 
 
 def test_pending_cancellation_visibility_on_visit_rows(env):
@@ -227,8 +229,9 @@ def test_unverifiable_pending_booking_makes_its_count_unknown(env):
     env.booking('p2', status='CANCELLATION_REQUESTED', jobs=[('g', 'ASSIGNED', '2027-01-24')],
                 job_ids=['g', 'ghost'])
     _, counts = env.get('/admin/requests', {'view': 'visit_counts', 'from': '2027-01-18', 'to': '2027-01-31'})
-    assert counts['counts']['cancellation_pending'] == {'count': None, 'exact': False,
-                                                        'reason': 'UNVERIFIABLE_VISIT_LINKS'}
+    assert counts['counts']['cancellation_pending_visits'] == {'count': None, 'exact': False,
+                                                               'reason': 'UNVERIFIABLE_VISIT_LINKS'}
+    assert counts['counts']['cancellation_requests'] == {'count': 1, 'exact': True}
 
 
 def test_legacy_untagged_visits_belong_to_the_primary_tenant_only(env):
