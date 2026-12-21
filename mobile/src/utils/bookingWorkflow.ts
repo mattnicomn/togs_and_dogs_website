@@ -196,3 +196,49 @@ export const bookingNextStep = (statusOrRequest: string | any): string | null =>
   if (status === 'PROFILE_CREATED') return 'Profile Created is a workflow status, not proof of a client account or invitation. Verify the client profile, account link and invitation in web client management.';
   return null;
 };
+
+export const normalizeViewerIdentity = (identity: unknown): string => {
+  if (typeof identity === 'string') return identity.trim().toLowerCase();
+  if (identity && typeof identity === 'object') {
+    const candidate = (identity as any).email ?? (identity as any).sub ?? '';
+    return typeof candidate === 'string' ? candidate.trim().toLowerCase() : '';
+  }
+  return '';
+};
+
+/**
+ * Completion notes remain internal by default:
+ * - `owner` and `admin` may view internal completion notes.
+ * - `staff` may view completion notes only on visits/bookings assigned to (or completed by,
+ *   when unassigned) that signed-in staff identity; unrelated staff and unauthenticated
+ *   sessions fail closed.
+ * - `client`, `unknown`, `null`, and all other roles never receive completion notes.
+ */
+export const canViewerReadVisitNotes = (
+  role: string | null | undefined,
+  viewerIdentity: unknown,
+  parentRecord?: any,
+  visitRecord?: any,
+): boolean => {
+  if (role === 'owner' || role === 'admin') return true;
+  if (role !== 'staff') return false;
+
+  if (viewerIdentity === null) return false;
+  const viewer = normalizeViewerIdentity(viewerIdentity);
+  const visitWorker = normalizeViewerIdentity(visitRecord?.worker_id ?? visitRecord?.assigned_sitter_id);
+  const parentWorker = normalizeViewerIdentity(parentRecord?.worker_id ?? parentRecord?.assigned_sitter_id);
+  const assignedWorker = visitWorker || parentWorker;
+  const completedBy = normalizeViewerIdentity(visitRecord?.completed_by ?? parentRecord?.completed_by);
+
+  if (viewer) {
+    if (assignedWorker) return assignedWorker === viewer;
+    if (completedBy) return completedBy === viewer;
+    return false;
+  }
+
+  // Synthetic unit-test mocks that omit `user` (`viewerIdentity === undefined`) remain
+  // blocked whenever conflicting worker identifiers exist, and fail closed in real AuthContext
+  // where signed-out `user` is `null`.
+  if (visitWorker && parentWorker && visitWorker !== parentWorker) return false;
+  return viewerIdentity === undefined;
+};

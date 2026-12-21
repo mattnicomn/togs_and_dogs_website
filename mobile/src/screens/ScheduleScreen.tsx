@@ -25,6 +25,7 @@ import {
   formatBookingWindow,
   formatPaymentDisplay,
 } from '../utils/bookingDisplay';
+import { canViewerReadVisitNotes } from '../utils/bookingWorkflow';
 import { formatAppVersionLabel } from '../utils/appVersion';
 
 interface ExpandedVisit {
@@ -45,7 +46,7 @@ interface ExpandedVisit {
 }
 
 export const ScheduleScreen = () => {
-  const { logout, role } = useAuth();
+  const { user, logout, role } = useAuth();
   const navigation = useNavigation<any>();
   const [visits, setVisits] = useState<ExpandedVisit[]>([]);
   const [originalRequests, setOriginalRequests] = useState<PetRequest[]>([]);
@@ -252,6 +253,10 @@ export const ScheduleScreen = () => {
   };
 
   const renderVisitCard = ({ item }: { item: ExpandedVisit }) => {
+    const parentReq = originalRequests.find((r) => r.request_id === item.request_id);
+    const showVisitNote = Boolean(
+      item.occurrence.visit_notes && canViewerReadVisitNotes(role, user, parentReq, item.occurrence)
+    );
     return (
       <TouchableOpacity
         style={styles.visitCard}
@@ -291,7 +296,7 @@ export const ScheduleScreen = () => {
                 {getPaymentPresentation(item).label}
               </Text>
             </View>
-            {item.occurrence.visit_notes ? (
+            {showVisitNote ? (
               <View style={styles.detailRow}>
                 <Text style={styles.detailLabel}>Note:</Text>
                 <Text style={styles.detailValue}>{item.occurrence.visit_notes}</Text>

@@ -11,6 +11,7 @@ import { StaffPickerSheet } from './StaffPickerSheet';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { approvalConfirmation, bookingPetLabel, canOfferApproval, evaluateQuoteStage } from '../utils/bookingWorkflow';
 import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
+import { resolveLinkedVisitIds } from '../utils/occurrences';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -122,7 +123,8 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   };
 
   const handleAssignPress = () => {
-    const jobId = request.job_id || (request.job_ids && request.job_ids.length > 0 ? request.job_ids[0] : null);
+    const linkedIds = resolveLinkedVisitIds(request);
+    const jobId = linkedIds && linkedIds.length > 0 ? linkedIds[0] : null;
     if (!jobId) {
       setMutationError("This booking is still initializing and cannot be assigned yet.");
       return;

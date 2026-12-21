@@ -147,4 +147,35 @@ describe('AG-3 web CareCard persisted completion-note history', () => {
     await waitFor(() => expect(getAdminRequest).not.toHaveBeenCalled());
     expect(screen.queryByText(/Internal completion note/)).not.toBeInTheDocument();
   });
+
+  it('blocks unrelated staff from hydrating or viewing another staff member’s persisted completion notes', async () => {
+    render(
+      <CareCard
+        pet={makeHistoricalPet('COMPLETED', {
+          worker_id: 'assigned-sitter@example.test',
+          visit_notes: 'Assigned sitter internal note',
+          job_completion_summary: {
+            total: 1,
+            completed: 1,
+            jobs: [
+              {
+                job_id: 'job-1',
+                worker_id: 'assigned-sitter@example.test',
+                status: 'COMPLETED',
+                visit_notes: 'Assigned sitter internal note',
+              },
+            ],
+          },
+        })}
+        onClose={vi.fn()}
+        onUpdate={vi.fn()}
+        onStatusUpdate={vi.fn()}
+        userRole="staff"
+        userEmail="other-sitter@example.test"
+      />,
+    );
+
+    await waitFor(() => expect(getAdminRequest).not.toHaveBeenCalled());
+    expect(screen.queryByText(/Assigned sitter internal note/)).not.toBeInTheDocument();
+  });
 });

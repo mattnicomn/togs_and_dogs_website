@@ -9,6 +9,7 @@ const mockReview = jest.fn();
 const mockLogout = jest.fn();
 const mockGoBack = jest.fn();
 let mockRole: string | null = 'staff';
+let mockUser: string | null | undefined = 'sitter@example.test';
 
 jest.mock('@react-navigation/native', () => {
   const ReactLocal = require('react');
@@ -36,7 +37,7 @@ jest.mock('../src/api/client', () => ({
 }));
 
 jest.mock('../src/auth/useAuth', () => ({
-  useAuth: () => ({ role: mockRole, logout: mockLogout }),
+  useAuth: () => ({ user: mockUser, role: mockRole, isAuthenticated: Boolean(mockRole && mockUser !== null), logout: mockLogout }),
 }));
 
 jest.mock('../src/hooks/useStaff', () => ({
@@ -47,7 +48,16 @@ jest.mock('../src/components/AdminQuoteEditor', () => ({
   AdminQuoteEditor: () => null,
   mergeQuoteRefresh: (prev: any) => prev,
 }));
-jest.mock('../src/components/CancellationDecisionPanel', () => ({ CancellationDecisionPanel: () => null }));
+jest.mock('../src/components/CancellationDecisionPanel', () => {
+  const ReactLocal = require('react');
+  const { Text } = require('react-native');
+  return {
+    CancellationDecisionPanel: ({ request }: any) =>
+      request?.status === 'CANCELLATION_REQUESTED'
+        ? ReactLocal.createElement(Text, { testID: 'cancellation-decision-panel' }, 'Cancellation Decision Pending')
+        : null,
+  };
+});
 jest.mock('../src/components/StaffPickerSheet', () => ({ StaffPickerSheet: () => null }));
 jest.mock('../src/components/ContentContainer', () => ({ ContentContainer: ({ children }: any) => children }));
 
@@ -62,6 +72,7 @@ const makeTwoVisitBooking = (overrides: any = {}) => ({
   selected_dates: ['2027-01-22', '2027-01-23'],
   visit_windows: ['MIDDAY'],
   status: 'ASSIGNED',
+  worker_id: 'sitter@example.test',
   job_ids: ['job-1', 'job-2'],
   special_instructions: 'Front gate code on file',
   job_completion_summary: {
@@ -97,6 +108,7 @@ describe('AG-3 completion notes discoverability, persistence, and history', () =
   beforeEach(() => {
     jest.clearAllMocks();
     mockRole = 'staff';
+    mockUser = 'sitter@example.test';
     mockComplete.mockResolvedValue({ status: 'COMPLETED' });
     alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
   });
@@ -259,6 +271,7 @@ describe('AG-3 completion notes discoverability, persistence, and history', () =
 
     // Client / unauthorized role never sees Saved Completion Notes
     mockRole = 'client';
+    mockUser = 'client@example.test';
     const clientView = await render(
       <RequestDetailScreen
         route={{ params: { request: mixedCancelled } }}
@@ -267,5 +280,145 @@ describe('AG-3 completion notes discoverability, persistence, and history', () =
     );
     expect(clientView.queryByText('Saved Completion Notes')).toBeNull();
     expect(clientView.queryByText(/Day 1 completed cleanly/)).toBeNull();
+    await clientView.unmount();
+
+    // Unrelated staff member never sees persisted completion notes belonging to another staff member's booking
+    mockRole = 'staff';
+    mockUser = 'unrelated-staff@example.test';
+    const unrelatedStaffView = await render(
+      <RequestDetailScreen
+        route={{ params: { request: mixedCancelled } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+    expect(unrelatedStaffView.queryByText('Saved Completion Notes')).toBeNull();
+    expect(unrelatedStaffView.queryByText(/Day 1 completed cleanly/)).toBeNull();
+  });
+
+  it('preserves CANCELLATION_REQUESTED parent status after completing an already-started visit across authoritative refresh, failed refresh, and lagging/stale refresh', async () => {
+    mockRole = 'owner';
+    mockUser = 'owner@example.test';
+    const pendingCancelSingleStarted = makeTwoVisitBooking({
+      status: 'CANCELLATION_REQUESTED',
+      selected_dates: ['2027-01-22'],
+      job_ids: ['job-1'],
+      job_completion_summary: {
+        total: 1,
+        completed: 0,
+        jobs: [
+          {
+            job_id: 'job-1',
+            request_id: 'req-notes-1',
+            occurrence_date: '2027-01-22',
+            occurrence_window: 'MIDDAY',
+            occurrence_index: 1,
+            status: 'ASSIGNED',
+            started_at: '2027-01-22T15:35:00Z',
+          },
+        ],
+      },
+    });
+
+    // Case 1: Post-completion refresh FAILS -> parent status MUST remain CANCELLATION_REQUESTED (never locally overwritten to COMPLETED)
+    mockRead.mockRejectedValueOnce(new Error('Refresh timeout after completion'));
+    const failedRefreshView = await render(
+      <RequestDetailScreen
+        route={{ params: { request: pendingCancelSingleStarted } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+    expect(failedRefreshView.getByTestId('cancellation-decision-panel')).toBeTruthy();
+    await fireEvent.press(failedRefreshView.getByText(/^Visit 1:/));
+    await fireEvent.changeText(
+      failedRefreshView.getByLabelText('Visit completion note (optional)'),
+      'Completed started walk while cancellation decision remains open.',
+    );
+    await fireEvent.press(failedRefreshView.getByText('Complete Visit'));
+    await fireEvent.press(failedRefreshView.getByText('Confirm'));
+
+    await waitFor(() => expect(mockComplete).toHaveBeenCalledWith(
+      'job-1',
+      'req-notes-1',
+      'Completed started walk while cancellation decision remains open.',
+    ));
+    await waitFor(() =>
+      expect(failedRefreshView.getByText(/Visit completed, but latest booking status could not be refreshed/)).toBeTruthy(),
+    );
+    // Parent cancellation decision stays open AND exact visit outcome + note remain preserved
+    expect(failedRefreshView.getByTestId('cancellation-decision-panel')).toBeTruthy();
+    expect(failedRefreshView.getByText(/Visit 1: 2027-01-22 · Mid-day \(10:30 AM–3:30 PM\) · COMPLETED/)).toBeTruthy();
+    expect(failedRefreshView.getByText('Saved Completion Notes')).toBeTruthy();
+    await failedRefreshView.unmount();
+
+    // Case 2: Post-completion refresh returns lagging child status (ASSIGNED) with parent CANCELLATION_REQUESTED -> preserves CANCELLATION_REQUESTED and exact completed child
+    mockRead.mockResolvedValueOnce(pendingCancelSingleStarted);
+    const staleRefreshView = await render(
+      <RequestDetailScreen
+        route={{ params: { request: pendingCancelSingleStarted } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+    await fireEvent.press(staleRefreshView.getByText(/^Visit 1:/));
+    await fireEvent.press(staleRefreshView.getByText('Complete Visit'));
+    await fireEvent.press(staleRefreshView.getByText('Confirm'));
+
+    await waitFor(() => expect(mockRead).toHaveBeenCalledTimes(2));
+    expect(staleRefreshView.getByTestId('cancellation-decision-panel')).toBeTruthy();
+    expect(staleRefreshView.getByText(/Visit 1: 2027-01-22 · Mid-day \(10:30 AM–3:30 PM\) · COMPLETED/)).toBeTruthy();
+  });
+
+  it('isolates in-memory drafts by signed-in identity and clears drafts across identity/role changes and logout', async () => {
+    mockRole = 'staff';
+    mockUser = 'sitter-a@example.test';
+    const booking = makeTwoVisitBooking({ worker_id: 'sitter-a@example.test' });
+
+    const view = await render(
+      <RequestDetailScreen
+        route={{ params: { request: booking } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+
+    await fireEvent.press(view.getByText(/^Visit 1:/));
+    await fireEvent.changeText(
+      view.getByLabelText('Visit completion note (optional)'),
+      'Sitter A private draft note',
+    );
+    expect(view.getByLabelText('Visit completion note (optional)').props.value).toBe('Sitter A private draft note');
+
+    // Switch signed-in identity to Sitter B -> Sitter A's draft is wiped and never exposed
+    mockUser = 'sitter-b@example.test';
+    await view.rerender(
+      <RequestDetailScreen
+        route={{ params: { request: booking } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+    expect(view.getByLabelText('Visit completion note (optional)').props.value).toBe('');
+
+    // Even if Sitter A signs back in later on the same mounted tree, prior wiped draft is not resurrected
+    await fireEvent.changeText(
+      view.getByLabelText('Visit completion note (optional)'),
+      'Sitter B draft before logout',
+    );
+    mockRole = null;
+    mockUser = null;
+    await view.rerender(
+      <RequestDetailScreen
+        route={{ params: { request: booking } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+    expect(view.queryByLabelText('Visit completion note (optional)')).toBeNull();
+
+    mockRole = 'staff';
+    mockUser = 'sitter-b@example.test';
+    await view.rerender(
+      <RequestDetailScreen
+        route={{ params: { request: booking } }}
+        navigation={{ goBack: mockGoBack, canGoBack: () => true }}
+      />,
+    );
+    expect(view.getByLabelText('Visit completion note (optional)').props.value).toBe('');
   });
 });
