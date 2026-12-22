@@ -532,6 +532,18 @@ def handler(event, context):
             from common.db import table as items_table
             from boto3.dynamodb.conditions import Key
             
+            # B3/B4: the client's own booking visits (strict allowlist projection). Served as a
+            # view of the routed GET /client/requests until /client/requests/{id}/visits exists.
+            if http_method == 'GET' and (
+                    (path == '/client/requests' and query_params.get('view') == 'visits')
+                    or (path.startswith('/client/requests/') and path.rstrip('/').endswith('/visits'))):
+                from common import visit_reads
+                visit_request_id = query_params.get('request_id') or path_params.get('requestId')
+                if not visit_request_id:
+                    parts = [p for p in path.split('/') if p]
+                    visit_request_id = parts[2] if len(parts) == 4 else None
+                return visit_reads.handle_client_visits(event, client_id, company_id, visit_request_id)
+
             if http_method == 'GET' and path == '/client/requests':
                 # Fetch only requests belonging to this client using table scan with filter
                 # (Since requests use PK=REQ#..., we scan and filter by client_id)
@@ -2532,6 +2544,11 @@ def handler(event, context):
 
 
         if http_method == 'GET':
+            # B3/B4 visit-level reads (owner/admin queues and counts, staff schedule). Served as
+            # views of the routed GET /admin/requests; canonical paths are accepted for later routes.
+            from common import visit_reads
+            if visit_reads.is_visit_read(path, query_params):
+                return visit_reads.handle_admin_get(event, query_params, path)
 
 
             request_id = path_params.get('requestId')
@@ -2575,7 +2592,22 @@ def handler(event, context):
                     if occurrence_summary is not None:
                         item['job_completion_summary'] = occurrence_summary
 
+                    extras = None
+                    if role in ('owner', 'admin'):
+                        # B3/B4: mixed-outcome summary, available cancellation history and
+                        # follow-up (recovery) state, from strongly consistent visit reads.
+                        try:
+                            from common import visit_reads
+                            from common.tenant_read_scope import effective_record_company
+                            extras = visit_reads.booking_detail_extras(
+                                table, item, effective_record_company(item))
+                        except Exception as extras_err:
+                            print(f"WARNING: visit summary unavailable: {type(extras_err).__name__}")
+                            extras = {"visit_summary": {"outcome": "UNAVAILABLE"}}
+
                     item = sanitize_booking_for_role(item, role)
+                    if extras:
+                        item = dict(item, **extras)
                     return success(item, event)
                 return not_found(f"Request {request_id} not found", event)
 
