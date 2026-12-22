@@ -61,3 +61,17 @@ def test_review_legacy_cancellation_notice_is_neutral():
         rv.handle_notifications(rv.WorkflowType.VISIT_BOOKING, 'ASSIGNED', 'CANCELLED',
                                 {'request_id': 'r', 'selected_dates': ['2030-01-01']}, {})
     assert notify.call_args.args[1]['cancellation_summary']['scope'] == 'UNKNOWN'
+
+
+def test_a_recovery_re_run_never_lists_dates_even_if_given_a_plan():
+    from common import booking_transition as bt
+    plan = {'kind': 'CANCEL', 'parent': {}, 'foreign': [], 'jobs': {'b': {'occurrence_date': '2030-01-02'}},
+            'updates': ['b'], 'preserved': [], 'unchanged': []}
+    notify = __import__('unittest.mock', fromlist=['MagicMock']).MagicMock(return_value={'success': True})
+    with patch('handlers.cancellation_handler.cleanup_cancelled_booking_calendar', return_value=''):
+        bt.direct_cancel_followups({'request_id': 'r', 'status': 'CANCELLED'}, 'r', 'c', 'd-1', notify,
+                                   recovery=True, plan=plan)
+        assert notify.call_args.args[1]['cancellation_summary']['scope'] == 'UNKNOWN'
+        notify.reset_mock()
+        bt.direct_cancel_followups({'request_id': 'r', 'status': 'CANCELLED'}, 'r', 'c', 'd-1', notify, plan=plan)
+        assert notify.call_args.args[1]['cancellation_summary']['cancelled_dates'] == ['2030-01-02']
