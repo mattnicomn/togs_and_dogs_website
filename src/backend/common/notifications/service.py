@@ -193,12 +193,45 @@ _CLAIM_STALE_SECONDS = 600          # a 'pending' claim older than this is treat
 _CLAIM_TTL_SECONDS = 30 * 24 * 3600  # DynamoDB TTL (expires_at) cleans claims up
 
 
+def _quote_revision(record):
+    """The quote revision as a positive integer string (revision 1 when absent or invalid)."""
+    try:
+        rev = int(record.get('quote_revision') or 1)
+    except (TypeError, ValueError):
+        rev = 1
+    return str(rev if rev > 0 else 1)
+
+
+def _quote_amount_display(record):
+    """'$123.45' from stored integer cents (int or Decimal), or '' when unknown."""
+    cents = record.get('quote_amount_cents')
+    try:
+        if cents is None or isinstance(cents, bool):
+            return ''
+        value = int(cents)
+        if value != cents or value < 0:
+            return ''
+        return f"${value / 100:,.2f}"
+    except (TypeError, ValueError):
+        return ''
+
+
 def _notification_cycle_key(event_type, record):
     """Workflow occurrence/cycle id that scopes idempotency, or None when the event has none."""
+    if event_type == 'QUOTE_SENT':
+        # N-C: one notice per quote revision. The claim key adds tenant, booking and the
+        # intended recipient, so a repeat send of the same revision is never re-emailed and
+        # a new revision gets its own notice.
+        return f"quote:r{_quote_revision(record)}"
     if event_type == 'VISIT_CANCELLED':
         cycle = record.get('cancellation_request_id')
         if isinstance(cycle, str) and cycle.strip():
             return f"cancellation:{cycle.strip()}"
+    if event_type == 'BOOKING_REQUESTED':
+        # I-1: one admin notice per booking request (B1A per-recipient send claim).
+        request_id = record.get('request_id')
+        if isinstance(request_id, str) and request_id.strip():
+            return f"booking:{request_id.strip()}"
     return None
 
 
@@ -316,7 +349,8 @@ def _resolve_potential_recipients_with_reasons(event_type, record, config):
         potential.append({
             "email": email_clean,
             "status": "active",
-            "reason": "Active recipient"
+            "reason": "Active recipient",
+            "role": role
         })
 
     is_welcome_event = event_type in ['WELCOME_INVITE_CLIENT', 'WELCOME_INVITE_STAFF', 'WELCOME_INVITE']
@@ -332,6 +366,9 @@ def _resolve_potential_recipients_with_reasons(event_type, record, config):
 
     if event_type == 'REQUEST_RECEIVED':
         add_pot(config.ADMIN_EMAIL, config.NOTIFY_ADMIN_ON_REQUEST_RECEIVED, "admin")
+
+    elif event_type == 'BOOKING_REQUESTED':
+        add_pot(config.ADMIN_EMAIL, config.NOTIFY_ADMIN_ON_BOOKING_REQUESTED, "admin")
         
     elif event_type == 'CUSTOMER_APPROVED':
         add_pot(get_client_email(record), config.NOTIFY_CLIENT_ON_APPROVAL, "client")
@@ -355,6 +392,9 @@ def _resolve_potential_recipients_with_reasons(event_type, record, config):
 
     elif event_type == 'PAYMENT_LINK_EMAIL':
         add_pot(get_client_email(record), True, "client")
+
+    elif event_type == 'QUOTE_SENT':
+        add_pot(get_client_email(record), config.NOTIFY_CLIENT_ON_QUOTE_SENT, "client")
         
     return potential
 
@@ -530,6 +570,11 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                 "details": record.get('details', 'No details provided.'),
                 "portal_url": config.PORTAL_URL if config else 'https://toganddogs.usmissionhero.com',
                 "cancellation_reason": record.get('cancellation_reason') or '',
+                # N2: only the visits this cancellation cancelled; UNKNOWN omits dates.
+                "cancellation_summary": (
+                    (record.get('cancellation_summary') if isinstance(record.get('cancellation_summary'), dict)
+                     else {"scope": "UNKNOWN", "source": None, "cancelled_dates": [], "completed_count": 0})
+                    if event_type == 'VISIT_CANCELLED' else None),
                 # Release 12T Payment Link fields:
                 "payment_url": record.get('stripe_payment_url'),
                 "amount_cents": record.get('payment_amount_cents'),
@@ -539,9 +584,36 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                 "expiry_note": "For security, Stripe Checkout links may expire after a short period once opened. If the link no longer works, contact us and we can send a new one.",
                 "sandbox": (os.environ.get("STRIPE_ENV") or os.environ.get("STRIPE_ENVIRONMENT") or "sandbox").lower() == 'sandbox'
             }
+            if event_type == 'QUOTE_SENT':
+                # N-C: quote facts for the customer's own quote; no payment link or Stripe data.
+                context["quote_amount_display"] = _quote_amount_display(record)
+                context["quote_revision"] = _quote_revision(record)
+                for key in ("payment_url", "amount_cents", "amount_display", "expiry_note", "sandbox"):
+                    context.pop(key, None)
 
         
-        subject, body_text, body_html = NotificationTemplates.get_template(event_type, context)
+        # Recipient-specific wording: one rendering per recipient role (client / staff / admin),
+        # so no recipient ever receives another audience's content. The first role a recipient
+        # was resolved for wins (least privileged first: client, staff, admin).
+        role_by_email = {}
+        for pot in potential_recipients:
+            if pot.get("status") == "active" and pot.get("role"):
+                role_by_email.setdefault(pot["email"], pot["role"])
+        per_audience = event_type == 'VISIT_CANCELLED'
+        rendered = {}
+
+        def _template_for(recipient):
+            audience = None
+            if per_audience:
+                audience = role_by_email.get(str(recipient).strip().lower()) or 'staff'
+                if audience not in ('client', 'staff', 'admin'):
+                    audience = 'staff'          # most restrictive wording for an unknown role
+            if audience not in rendered:
+                ctx = context if audience is None else dict(context, audience=audience)
+                rendered[audience] = NotificationTemplates.get_template(event_type, ctx)
+            return rendered[audience]
+
+        subject, body_text, body_html = _template_for(recipients[0])
         if not subject:
             msg = f"Notification failed: No template for {event_type}."
             print(f"NOTIFICATION_MISSING_TEMPLATE: {msg}")
@@ -591,11 +663,12 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                     continue
 
             try:
+                r_subject, r_text, r_html = _template_for(r)
                 result = client.send_email(
                     recipients=[r],
-                    subject=subject,
-                    body_text=body_text,
-                    body_html=body_html,
+                    subject=r_subject,
+                    body_text=r_text,
+                    body_html=r_html,
                     event_key=event_key
                 )
             except Exception as send_err:

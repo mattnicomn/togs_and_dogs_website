@@ -26,14 +26,15 @@ describe('R2 VisitExecutionPanel', () => {
 
   test('staff starts then completes the exact visit', async () => {
     getAdminRequest.mockResolvedValueOnce(detail([job()]))
-      .mockResolvedValueOnce(detail([job({ started_at: '2030-01-05T09:00:00Z', status: 'IN_PROGRESS' })]))
+      // B2: the backend records Start as started_at and keeps the job ASSIGNED.
+      .mockResolvedValueOnce(detail([job({ started_at: '2030-01-05T09:00:00Z', status: 'ASSIGNED' })]))
       .mockResolvedValueOnce(detail([job({ status: 'COMPLETED' })]));
     startJob.mockResolvedValue({});
     completeJob.mockResolvedValue({});
     render(<VisitExecutionPanel request={request} userRole="staff" />);
     fireEvent.click(await screen.findByRole('button', { name: /Start Visit 1/ }));
     await waitFor(() => expect(startJob).toHaveBeenCalledWith('job-1', 'req-1'));
-    expect(await screen.findByText(/In progress/)).toBeInTheDocument();
+    expect(await screen.findByText(/In Progress/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Start Visit 1/ })).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Visit notes (optional)'), { target: { value: ' Fed and walked ' } });
     fireEvent.click(screen.getByRole('button', { name: /Complete Visit 1/ }));

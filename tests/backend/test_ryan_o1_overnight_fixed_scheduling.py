@@ -262,7 +262,8 @@ class _CancellationTable:
         self.request = request
         self.jobs = jobs
 
-    def get_item(self, *, Key):
+    def get_item(self, *, Key, ConsistentRead=False):
+        # B2: the cancellation in-progress guard reads each linked visit strongly.
         return {"Item": self.jobs.get(Key["PK"])}
 
     def update_item(self, **kwargs):

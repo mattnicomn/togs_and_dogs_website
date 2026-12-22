@@ -61,6 +61,12 @@ def mock_get_item(pk, sk):
 
     return None
 
+def mock_table_get_item(Key, ConsistentRead=False):
+    # B2: the cancellation in-progress guard reads linked visits through the table.
+    item = mock_get_item(Key["PK"], Key["SK"])
+    return {"Item": item} if item else {}
+
+
 def mock_get_effective_role(event):
     return 'admin'
 
@@ -101,7 +107,8 @@ def test_cancel_multi_day_req(mock_log, mock_cascade, mock_role, mock_notify, mo
         "client_id": "client-123",
         "decision": "APPROVE"
     }
-    
+    mock_table.get_item.side_effect = mock_table_get_item
+
     res = handle_admin_decision(body, event)
     
     assert res["statusCode"] == 200

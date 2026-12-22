@@ -115,7 +115,8 @@ class _CancellationTable:
         self.jobs = jobs
         self.update_calls = []
 
-    def get_item(self, *, Key):
+    def get_item(self, *, Key, ConsistentRead=False):
+        # B2: the cancellation in-progress guard reads each linked visit strongly.
         return {"Item": self.jobs.get(Key["PK"])}
 
     def update_item(self, **kwargs):
@@ -208,7 +209,10 @@ def test_check_in_multi_window_cancellation_cascades_and_deduplicates_calendar_c
     assert "google_event_id" not in jobs["JOB#child-3"]
     assert "google_event_id" not in jobs["JOB#child-4"]
     assert "google_event_id" not in jobs["JOB#child-5"]
-    notify.assert_called_once_with("VISIT_CANCELLED", request)
+    # N2: these child visits carry no visit dates, so the affected visits cannot be named and the
+    # notice omits dates (never the booking's full date list).
+    notify.assert_called_once_with("VISIT_CANCELLED", dict(request, cancellation_summary={
+        "scope": "UNKNOWN", "source": "REQUEST", "cancelled_dates": [], "completed_count": 0}))
 
 
 def test_check_in_multi_window_assignment_cascades_to_all_children_and_batches_notifications():
