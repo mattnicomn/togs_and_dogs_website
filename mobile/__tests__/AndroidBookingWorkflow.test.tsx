@@ -29,7 +29,6 @@ const hydratedVisits = async (started: boolean, role: string | null = 'staff') =
   ] } }));
   const v = await screen(booking({ job_ids: ['a', 'b'] }));
   if (role === 'staff' || role === 'owner' || role === 'admin') {
-    await fireEvent.press(v.getByText('Load / refresh visits'));
     await waitFor(() => expect(v.getByText(/^Visit 1:/)).toBeTruthy());
   }
   return v;
@@ -125,7 +124,6 @@ describe('Android booking workflow remediation', () => {
   it('keeps failed hydration retryable and never falls back to a guessed child', async () => {
     mockRole = 'staff'; mockRead.mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce(booking({ job_ids: ['a', 'b'] }));
     const v = await screen(booking({ job_ids: ['a', 'b'] }));
-    await fireEvent.press(v.getByText('Load / refresh visits'));
     expect(await v.findByText('Offline')).toBeTruthy();
     expect(v.queryByText('Start Visit')).toBeNull();
     await fireEvent.press(v.getByText('Load / refresh visits'));
