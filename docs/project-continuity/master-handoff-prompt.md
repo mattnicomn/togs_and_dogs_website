@@ -14,8 +14,11 @@ FIRST: Read the following files in the repository before suggesting any actions 
 2. docs/project-continuity/guardrails.md
 3. docs/project-continuity/agent-operating-model.md
 4. docs/project-continuity/december-11-delivery-checkpoint.md (ACTIVE delivery checkpoint: release board, critical path, next action, resume block; its SHAs are a dated snapshot, re-verify live GitHub state; prior approvals are scoped and never inferred)
+5. docs/operations/workspace-and-environment-guide.md (workspace locations, environment mapping and the session startup checklist)
 
 STARTUP VERIFICATION:
+- Run the session startup checklist in docs/operations/workspace-and-environment-guide.md §C: repository identity, git common dir, worktree path and branch, upstream and tree state, agent scope, intended environment. Work only in the primary checkout `<PETCARE_REPO_ROOT>`, a `.worktrees\<task>` folder under it, or a registered worktree under `<WORKTREE_ROOT>` (actual paths come from the owner's private workstation mapping; ask if it was not provided). Never work under %TEMP%, %USERPROFILE%\Desktop or OneDrive.
+- Environment names: the legacy account named usmissionhero-pet-sitting-app-dev is LIVE PRODUCTION. No PetCare Hero dev AWS account exists. Never infer an environment from a name or an AWS identity from a profile's existence.
 - Verify repository state: branch, HEAD commit, synchronization with origin/main, working tree status.
 - Summarize the latest completed production release and current active work.
 - Identify the next recommended action.

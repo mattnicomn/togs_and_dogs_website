@@ -238,6 +238,7 @@ Togs & Dogs is Ryan's individual pet-care business/tenant. It is NOT the USMissi
 | Emergency response | `docs/operations/emergency-response-checklist.md` |
 | Google Calendar reauth | `docs/operations/google-calendar-reauthorization.md` |
 | Matthew monitoring checklist | `docs/operations/matthew-monitoring-checklist.md` |
+| Workspace locations, environment mapping and session startup checklist | `docs/operations/workspace-and-environment-guide.md` |
 | Email deliverability | `docs/operations/email-deliverability-controls.md` |
 
 ## Policies
