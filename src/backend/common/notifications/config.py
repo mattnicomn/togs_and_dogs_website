@@ -21,6 +21,8 @@ class NotificationConfig:
     NOTIFY_STAFF_ON_ASSIGNMENT = os.environ.get('NOTIFY_STAFF_ON_ASSIGNMENT', 'true').lower() == 'true'
     NOTIFY_CLIENT_ON_CANCELLED = os.environ.get('NOTIFY_CLIENT_ON_CANCELLED', 'true').lower() == 'true'
     NOTIFY_STAFF_ON_CANCELLED = os.environ.get('NOTIFY_STAFF_ON_CANCELLED', 'true').lower() == 'true'
+    # N-C: the customer is told when a quote is sent (one email per quote revision).
+    NOTIFY_CLIENT_ON_QUOTE_SENT = os.environ.get('NOTIFY_CLIENT_ON_QUOTE_SENT', 'true').lower() == 'true'
 
     # Rate Governance (Track B)
     DAILY_CAP = int(os.environ.get('NOTIFICATION_DAILY_CAP', '100'))
