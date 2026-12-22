@@ -257,7 +257,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     const expectsVisitDetails =
       linked === null ||
       linked.length > 1 ||
-      (linked.length === 1 && ['COMPLETED', 'CANCELLED', 'ARCHIVED'].includes(statusUpper)) ||
+      (linked.length === 1 && statusUpper === 'COMPLETED') ||
       (['COMPLETED', 'CANCELLED', 'ARCHIVED'].includes(statusUpper) &&
         ((request?.selected_dates?.length ?? 0) > 1 || Number(request?.completed_count || 0) > 0));
     if (!expectsVisitDetails) return;
