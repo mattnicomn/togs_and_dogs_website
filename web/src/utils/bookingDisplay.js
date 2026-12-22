@@ -1,5 +1,127 @@
 import { SERVICE_TYPES } from '../generated/contracts.js';
 
+export const AUTHORITATIVE_BUSINESS_TIMEZONE = 'America/New_York';
+
+export function resolveBusinessTimeZone(tenantOrTimeZone) {
+  const candidate =
+    typeof tenantOrTimeZone === 'string'
+      ? tenantOrTimeZone.trim()
+      : typeof tenantOrTimeZone?.timezone === 'string'
+        ? tenantOrTimeZone.timezone.trim()
+        : typeof tenantOrTimeZone?.business_timezone === 'string'
+          ? tenantOrTimeZone.business_timezone.trim()
+          : '';
+  if (!candidate) return AUTHORITATIVE_BUSINESS_TIMEZONE;
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return AUTHORITATIVE_BUSINESS_TIMEZONE;
+  }
+}
+
+/**
+ * Formats an ISO UTC timestamp into human-readable business-local date and time
+ * (defaulting to America/New_York, e.g. "Jan 1, 2030, 5:00 AM EST") without
+ * mutating the raw server value.
+ */
+export function formatBusinessTimestamp(isoValue, tenantOrTimeZone = AUTHORITATIVE_BUSINESS_TIMEZONE) {
+  if (isoValue === null || isoValue === undefined) return null;
+  const raw = String(isoValue).trim();
+  if (!raw) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  const timeZone = resolveBusinessTimeZone(tenantOrTimeZone);
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+    timeZoneName: 'short',
+  }).format(parsed);
+}
+
+/**
+ * Evaluates canonical quote stage presentation for web admin surfaces, matching
+ * backend approval gates and mobile quote-stage semantics.
+ */
+export function evaluateWebQuoteStage(record) {
+  const status = typeof record?.status === 'string' ? record.status.trim().toUpperCase() : '';
+  const quoteStatus = typeof record?.quote_status === 'string' ? record.quote_status.trim().toUpperCase() : '';
+  const amount = typeof record?.quote_amount_cents === 'number' ? record.quote_amount_cents : Number(record?.quote_amount_cents);
+  const hasPositiveAmount = Number.isFinite(amount) && amount > 0;
+  const currentRevision = record?.quote_revision;
+  const acceptedRevision = record?.accepted_quote_revision;
+  const acceptedAmount = record?.accepted_quote_amount_cents;
+
+  const revisionMatches =
+    acceptedRevision === undefined || acceptedRevision === null
+      ? true
+      : currentRevision !== undefined && currentRevision !== null && Number(acceptedRevision) === Number(currentRevision);
+  const amountMatches =
+    acceptedAmount === undefined || acceptedAmount === null
+      ? true
+      : hasPositiveAmount && Number(acceptedAmount) === Number(amount);
+
+  if (quoteStatus === 'ACCEPTED') {
+    if (hasPositiveAmount && revisionMatches && amountMatches) {
+      return {
+        stage: 'QUOTE_ACCEPTED',
+        label: 'Quote Accepted',
+        chipClass: 'status-chip status-chip--ready',
+        isCurrentAccepted: true,
+      };
+    }
+    return {
+      stage: 'QUOTE_REVISION_PENDING',
+      label: 'Quote Revision Pending',
+      chipClass: 'status-chip status-chip--quoted',
+      isCurrentAccepted: false,
+    };
+  }
+  if (quoteStatus === 'DECLINED') {
+    return {
+      stage: 'QUOTE_DECLINED',
+      label: 'Quote Declined',
+      chipClass: 'status-chip status-chip--rejected',
+      isCurrentAccepted: false,
+    };
+  }
+  if (quoteStatus === 'SENT') {
+    return {
+      stage: 'QUOTE_SENT',
+      label: 'Quote Sent',
+      chipClass: 'status-chip status-chip--quoted',
+      isCurrentAccepted: false,
+    };
+  }
+  if (quoteStatus === 'DRAFT') {
+    return {
+      stage: 'QUOTE_DRAFT',
+      label: 'Quote Draft',
+      chipClass: 'status-chip status-chip--new',
+      isCurrentAccepted: false,
+    };
+  }
+  if (status === 'QUOTE_SENT' || status === 'QUOTED') {
+    return {
+      stage: 'QUOTE_SENT_UNVERIFIED',
+      label: 'Quote Sent',
+      chipClass: 'status-chip status-chip--quoted',
+      isCurrentAccepted: false,
+    };
+  }
+  return {
+    stage: 'NONE',
+    label: null,
+    chipClass: null,
+    isCurrentAccepted: false,
+  };
+}
+
 function cleanNonEmptyString(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();

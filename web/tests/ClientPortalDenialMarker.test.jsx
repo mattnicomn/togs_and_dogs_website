@@ -80,9 +80,6 @@ describe('D-1 ClientPortal cancellation-denial marker', () => {
   });
 
   test('a client can submit another cancellation request from a denied booking', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
-    vi.stubGlobal('prompt', vi.fn(() => 'Changed plans'));
-    vi.stubGlobal('alert', vi.fn());
     getClientRequests.mockResolvedValue({
       requests: [booking('req-9', { cancellation_denied: true, cancellation_denied_at: DENIED_AT })]
     });
@@ -90,6 +87,11 @@ describe('D-1 ClientPortal cancellation-denial marker', () => {
     await screen.findByTestId(NOTICE_ID);
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await screen.findByRole('dialog', { name: /Request Booking Cancellation/i });
+    fireEvent.change(screen.getByLabelText(/Reason for cancellation/i), {
+      target: { value: 'Changed plans' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Cancellation Request' }));
     await waitFor(() => expect(requestCancellation).toHaveBeenCalledTimes(1));
     expect(requestCancellation).toHaveBeenCalledWith('req-9', 'client-1', 'Changed plans');
   });
