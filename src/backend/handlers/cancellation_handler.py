@@ -139,6 +139,19 @@ def _visits_in_progress(item, request_id):
     return found
 
 
+def _read_visit_strong(jid, request_id):
+    """One linked visit with a strongly consistent read (post-commit calendar cleanup must not
+    mistake a just-cancelled visit for an active one). None when missing or unreadable, which
+    callers treat as an unverifiable visit (its event is kept)."""
+    try:
+        resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"}, ConsistentRead=True)
+    except Exception as read_err:
+        print(f"WARNING: [B2] Visit unreadable during calendar cleanup: {type(read_err).__name__}")
+        return None
+    item = resp.get('Item') if isinstance(resp, dict) else None
+    return item if isinstance(item, dict) and item else None
+
+
 def _conflict(code, message, event, **extra):
     body = {"error": message, "code": code}
     body.update({k: v for k, v in extra.items() if v is not None})
@@ -622,6 +635,13 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     except Exception as ex:
         note_failure("JOB_CASCADE", "JOB_CASCADE_FAILED", ex)
 
+    return cleanup_cancelled_booking_calendar(item, request_id, client_id, note_failure)
+
+
+def cleanup_cancelled_booking_calendar(item, request_id, client_id, note_failure):
+    """Calendar cleanup for a CANCELLED booking (decision APPROVE, its replay, and the direct
+    cancellation paths in common.booking_transition). Idempotent; see
+    _run_idempotent_approve_effects for the preservation rules. Returns a user-facing message."""
     # 2. Google Calendar Removal
     from common.google_calendar import delete_event_detailed
     calendar_msg = ""
@@ -640,7 +660,7 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     has_completed = False
 
     for jid in job_ids:
-        job_item = get_item(f"JOB#{jid}", f"REQ#{request_id}")
+        job_item = _read_visit_strong(jid, request_id)
         if not isinstance(job_item, dict) or not job_item:
             ambiguous = True
             continue

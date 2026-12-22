@@ -35,6 +35,21 @@ def world(monkeypatch):
     # B2: the cancellation in-progress guard reads linked visits through the table.
     table.get_item.side_effect = lambda Key, ConsistentRead=False: (
         {'Item': records[Key['PK']]} if Key['PK'] in records else {})
+    def apply_transaction(TransactItems):
+        # B2 cascade safeguards: direct status changes commit through one transaction.
+        for op in TransactItems:
+            upd = op['Update']
+            rec = records.get(upd['Key']['PK'])
+            if rec is None:
+                continue
+            values = upd['ExpressionAttributeValues']
+            for name_key, attr in upd['ExpressionAttributeNames'].items():
+                if attr == 'status' and name_key.startswith('#p'):
+                    rec['status'] = values[':' + name_key[1:]]
+            if ':s' in values:
+                rec['status'] = values[':s']
+    table.meta.client.transact_write_items.side_effect = apply_transaction
+    table.name = 'ptm0-table'
     table.query.return_value = {'Items': [{'email': 'worker@example.invalid',
         'cognito_sub': 'linked', 'is_active': True, 'is_assignable': True}]}
     for mod in (db, review, cancellation):
@@ -78,8 +93,12 @@ def test_review_delete_explicit_validated_owner(world, tenant, children):
     response = review.handler(event(tenant, {'request_id': 'r', 'client_id': 'c',
         'status': 'CANCELLED', 'company_id': 'hostile_body_tenant'}), None)
     assert response['statusCode'] == 200
-    world[3].assert_called_once_with('child-event' if children else 'parent-event',
-                                     'r', company_id=tenant)
+    # B2: a direct cancellation uses the cancellation decision's calendar rules (child event,
+    # and the parent's own event when no visit is completed), always with the validated owner.
+    world[3].assert_not_called()
+    deleted = sorted(c.args[0] for c in world[4].call_args_list)
+    assert deleted == (['child-event', 'parent-event'] if children else ['parent-event'])
+    assert all(c.kwargs == {'company_id': tenant} for c in world[4].call_args_list)
 
 
 @pytest.mark.parametrize('tenant', TENANTS)

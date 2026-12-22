@@ -4059,6 +4059,67 @@ def handler(event, context):
                             print(f"REJECTED: [AdminBulk] {action} blocked for {actual_pk}: {decision.code} ({decision.reason})")
                             continue
 
+                    # B2 cascade safeguards: a direct cancellation or Back to Approved changes the
+                    # booking and its eligible visits in ONE transaction, refused before any write
+                    # (common.booking_transition). Other actions keep their existing path.
+                    from common import booking_transition as bt
+                    is_request = actual_pk.startswith('REQ#')
+                    tx_request_id = actual_pk[len('REQ#'):] if is_request else None
+                    tx_client_id = actual_sk[len('CLIENT#'):] if actual_sk.startswith('CLIENT#') else actual_sk
+                    def _bulk_repeat_cancel():
+                        # Repeat: no booking write, audit or new cancellation. The idempotent calendar
+                        # cleanup and the claim-keyed notice are re-checked, so an interrupted
+                        # follow-up completes without another business cancellation.
+                        recov = bt.recover_direct_cancellation(_table, current_item, tx_request_id,
+                                                               tx_client_id, notify_event)
+                        results["skipped"] += 1
+                        results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                    "reason": "Already cancelled; follow-ups re-checked.",
+                                                    "code": "ALREADY_CANCELLED",
+                                                    "codes": [w['code'] for w in (recov or [])]})
+
+                    if is_request and action == 'CANCELLED' and prev_status == 'CANCELLED':
+                        _bulk_repeat_cancel()
+                        continue
+                    if is_request and action == 'APPROVED' and prev_status == 'APPROVED':
+                        # A repeated Back to Approved / Approve must not run the default visit cascade
+                        # again (it would reset in-progress visits and resurrect cancelled ones) or
+                        # send another customer notice.
+                        results["skipped"] += 1
+                        results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                    "reason": "Already approved. Nothing was changed.",
+                                                    "code": bt.CODE_ALREADY_APPROVED})
+                        continue
+                    transition = (bt.transition_kind(prev_status, new_status)
+                                  if is_request and action in ('CANCELLED', 'APPROVED') else None)
+                    direct_cancellation_id = None
+                    if transition:
+                        try:
+                            tx_items, tx_plan, direct_cancellation_id = bt.prepare(
+                                _table, current_item, tx_request_id, tx_client_id, transition, new_status,
+                                user_email, now_iso, {"action": f"ADMIN_{action}", "timestamp": now_iso})
+                            refused_code = bt.commit_transition(_table, tx_items)
+                            if not refused_code:
+                                # From here the booking is the committed snapshot.
+                                current_item = bt.committed_parent(tx_plan)
+                        except bt.TransitionRefused as refused:
+                            refused_code = refused.code
+                        except Exception as tx_err:
+                            # Not committed (a transaction writes all or nothing); other records go on.
+                            print(f"ERROR: [AdminBulk] {action} transaction failed for {actual_pk}: "
+                                  f"{type(tx_err).__name__}")
+                            refused_code = bt.CODE_COMMIT_FAILED
+                        if refused_code == bt.CODE_ALREADY_CANCELLED:
+                            _bulk_repeat_cancel()      # a stale read hid an already-applied cancel
+                            continue
+                        if refused_code:
+                            print(f"REJECTED: [AdminBulk] {action} refused for {actual_pk}: {refused_code}")
+                            results["failed" if refused_code == bt.CODE_COMMIT_FAILED else "skipped"] += 1
+                            results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                        "reason": bt.MESSAGES[refused_code],
+                                                        "code": refused_code})
+                            continue
+
                     db_success = False
                     effective_new_status = new_status
 
@@ -4122,6 +4183,9 @@ def handler(event, context):
                                 effective_new_status = prev_status
                             except Exception as e:
                                 print(f"ERROR: [{action}] Failed updating {actual_pk}: {e}")
+                    elif transition:
+                        db_success = True   # committed by the booking transition above
+                        effective_new_status = new_status
                     else:
                         extra_attrs = {}
                         if action == 'DELETE':
@@ -4161,6 +4225,16 @@ def handler(event, context):
                                                 UpdateExpression="SET google_event_id = :gid",
                                                 ExpressionAttributeValues={":gid": cal_res['event_id']}
                                             )
+                            elif transition == bt.CANCEL:
+                                # After the commit: calendar cleanup with the cancellation
+                                # decision's rules and one notice per recipient for this direct
+                                # cancellation.
+                                follow = bt.direct_cancel_followups(current_item, tx_request_id, tx_client_id,
+                                                                    direct_cancellation_id, notify_event)
+                                if follow:
+                                    results['failures'].append({'record': f'{actual_pk}/{actual_sk}',
+                                                                'reason': 'Cancelled; some follow-ups did not complete.',
+                                                                'codes': [w['code'] for w in follow]})
                             elif effective_new_status in ['CANCELLED', 'ARCHIVED', 'DELETED']:
                                 if not is_multi_day_req:
                                     eid = current_item.get('google_event_id')
@@ -4201,13 +4275,15 @@ def handler(event, context):
                                                         'reason': 'Calendar operation failed'})
 
                         # Trigger notifications for relevant changes
-                        if effective_new_status == 'APPROVED' and current_item.get('workflow_type') == 'CUSTOMER_INTAKE':
+                        if (effective_new_status == 'APPROVED' and transition != bt.RESET
+                                and current_item.get('workflow_type') == 'CUSTOMER_INTAKE'):
                             notify_event('CUSTOMER_APPROVED', current_item)
-                        elif effective_new_status == 'CANCELLED':
+                        elif effective_new_status == 'CANCELLED' and transition != bt.CANCEL:
                             notify_event('VISIT_CANCELLED', current_item)
                         
                         # Cascade REQ → JOB for admin actions.
-                        if actual_pk.startswith('REQ#') and (current_item.get('job_id') or current_item.get('job_ids')):
+                        if (actual_pk.startswith('REQ#') and not transition
+                                and (current_item.get('job_id') or current_item.get('job_ids'))):
                             try:
                                 from common.cascade import cascade_status_to_job
                                 remove_worker = (prev_status == 'ASSIGNED' and effective_new_status == 'APPROVED')

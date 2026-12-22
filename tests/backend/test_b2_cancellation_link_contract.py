@@ -149,7 +149,9 @@ def test_duplicate_ids_are_read_cascaded_and_cleaned_once(env):
     assert res['statusCode'] == 200
     guard_reads = [c for c in env.get_spy.call_args_list
                    if c.kwargs.get('Key', {}).get('PK') == 'JOB#a' and c.kwargs.get('ConsistentRead')]
-    assert len(guard_reads) == 1
+    # One strong read by the APPROVE guard and one by post-commit calendar cleanup (#112); the
+    # duplicated ids are never read twice by either.
+    assert len(guard_reads) == 2
     job_writes = [c for c in env.update_spy.call_args_list
                   if c.kwargs['Key']['PK'] == 'JOB#a' and ':s' in c.kwargs.get('ExpressionAttributeValues', {})]
     assert len(job_writes) == 1
