@@ -343,6 +343,105 @@ describe('B3 independent web operational workflow corrections', () => {
     expect(bookingQueueBtn.querySelector('.filter-count')).toBeNull();
   });
 
+  it('B3-E hardening: invalidates or recalculates closed-queue counts across timeframe changes, filter switches, cancellation, archiving/restoring, manual refresh, and incomplete pagination (preserving unknown as unavailable)', async () => {
+    let activeRecords = [
+      makeAdminRecord('req-act-1', 'PENDING_REVIEW'),
+      makeAdminRecord('req-act-2', 'APPROVED', { job_ids: ['job-2'] }),
+    ];
+    let cancelledRecords = [makeAdminRecord('req-can-1', 'CANCELLED', { pet_name: 'Rocky', pet_names: 'Rocky' })];
+    let archivedRecords = [makeAdminRecord('req-arc-1', 'ARCHIVED', { pet_name: 'Buster', pet_names: 'Buster' })];
+    let cancelledLastKey = null;
+
+    getAdminRequests.mockImplementation(async (status, startKey) => {
+      if (status === 'CANCELLED') {
+        return { requests: cancelledRecords, lastKey: startKey ? null : cancelledLastKey };
+      }
+      if (status === 'ARCHIVED') {
+        return { requests: archivedRecords, lastKey: null };
+      }
+      return { requests: activeRecords, lastKey: null };
+    });
+
+    const { reviewRequest, performAdminAction } = await import('../src/api/client');
+    reviewRequest.mockImplementation(async (reqId, _clientId, targetStatus) => {
+      if (targetStatus === 'CANCELLED') {
+        const moved = activeRecords.find((r) => r.request_id === reqId);
+        activeRecords = activeRecords.filter((r) => r.request_id !== reqId);
+        if (moved) cancelledRecords = [...cancelledRecords, { ...moved, status: 'CANCELLED' }];
+      }
+      return { message: 'Updated' };
+    });
+    performAdminAction.mockImplementation(async (pk, _sk, action) => {
+      if (action === 'ARCHIVE') {
+        const moved = activeRecords.find((r) => r.PK === pk);
+        activeRecords = activeRecords.filter((r) => r.PK !== pk);
+        if (moved) archivedRecords = [...archivedRecords, { ...moved, status: 'ARCHIVED' }];
+      } else if (action === 'UNARCHIVE') {
+        const moved = archivedRecords.find((r) => r.PK === pk);
+        archivedRecords = archivedRecords.filter((r) => r.PK !== pk);
+        if (moved) activeRecords = [...activeRecords, { ...moved, status: 'APPROVED' }];
+      }
+      return { message: 'Lifecycle updated' };
+    });
+
+    render(<AdminDashboard />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Request List' }));
+    expect(await screen.findByRole('button', { name: /Booking Queue \(2\)/i })).toBeInTheDocument();
+
+    // 1. Load Closed / History -> Cancelled (1) and Saved for Records (1)
+    fireEvent.click(screen.getByRole('button', { name: /^Cancelled$/i }));
+    expect(await screen.findByRole('button', { name: /^Cancelled \(1\)$/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Saved for Records$/i }));
+    expect(await screen.findByRole('button', { name: /^Saved for Records \(1\)$/i })).toBeInTheDocument();
+
+    // 2. Changing timeframe to DAILY hides all global counts (unavailable, not 0); returning to ALL keeps non-viewed closed counts unavailable until visited
+    const timeframeSelect = screen.getByDisplayValue('All Time');
+    fireEvent.change(timeframeSelect, { target: { value: 'DAILY' } });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Booking Queue$/i }).querySelector('.filter-count')).toBeNull();
+      expect(screen.getByRole('button', { name: /^Cancelled$/i }).querySelector('.filter-count')).toBeNull();
+      expect(screen.getByRole('button', { name: /^Saved for Records$/i }).querySelector('.filter-count')).toBeNull();
+    });
+    fireEvent.change(timeframeSelect, { target: { value: 'ALL' } });
+    expect(await screen.findByRole('button', { name: /^Saved for Records \(1\)$/i })).toBeInTheDocument();
+    // Cancelled was invalidated on timeframe change and remains unavailable (no stale (1) or fake (0))
+    expect(screen.getByRole('button', { name: /^Cancelled$/i }).querySelector('.filter-count')).toBeNull();
+
+    // 3. Restoring (Unarchive) from Saved for Records recalculates Saved for Records (0) and invalidates active snapshot until active view is loaded
+    fireEvent.click(await screen.findByRole('button', { name: /Actions for Buster/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Unarchive' }));
+    expect(await screen.findByRole('button', { name: /^Saved for Records \(0\)$/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Booking Queue$/i }).querySelector('.filter-count')).toBeNull();
+
+    // 4. Switching back to Booking Queue loads fresh active count (3), and cancelling a booking invalidates closed Cancelled count until visited, where it recalculates to (2)
+    fireEvent.click(screen.getByRole('button', { name: /^Cancelled$/i }));
+    expect(await screen.findByRole('button', { name: /^Cancelled \(1\)$/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Booking Queue$/i }));
+    expect(await screen.findByRole('button', { name: /^Booking Queue \(3\)$/i })).toBeInTheDocument();
+
+    const miloActions = await screen.findAllByRole('button', { name: /Actions for Milo/i });
+    fireEvent.click(miloActions[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel Request' }));
+    expect(await screen.findByRole('button', { name: /^Booking Queue \(2\)$/i })).toBeInTheDocument();
+    // Stale Cancelled (1) was invalidated to unavailable (not stale 1, not 0)
+    expect(screen.getByRole('button', { name: /^Cancelled$/i }).querySelector('.filter-count')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Cancelled$/i }));
+    expect(await screen.findByRole('button', { name: /^Cancelled \(2\)$/i })).toBeInTheDocument();
+
+    // 5. Manual Refresh List invalidates cached non-active closed counts (Saved for Records) while recalculating current view
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh List' }));
+    expect(await screen.findByRole('button', { name: /^Cancelled \(2\)$/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Saved for Records$/i }).querySelector('.filter-count')).toBeNull();
+
+    // 6. Incomplete paginated response on Cancelled clears Cancelled count to unavailable (null, never partial count or 0)
+    cancelledLastKey = 'page-2-token';
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh List' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Cancelled$/i }).querySelector('.filter-count')).toBeNull();
+    });
+  });
+
   it('B3-F: formats CancellationDecisionModal timestamps in business-local America/New_York time instead of raw UTC', async () => {
     getAdminRequest.mockResolvedValue(
       makeAdminRecord('req-tz-1', 'CANCELLATION_REQUESTED', {

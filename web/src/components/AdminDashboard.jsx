@@ -1205,17 +1205,40 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     }
   };
 
+  const invalidateCachedPoolCounts = ({ invalidateActive = false, invalidateClosed = true } = {}) => {
+    if (invalidateClosed) {
+      setClosedPoolCounts({});
+    }
+    if (invalidateActive) {
+      setActivePoolSnapshot({ items: [], complete: false, loaded: false });
+    }
+  };
+
+  const isViewingClosedPartition = () =>
+    ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DELETED', 'TRASH', 'ARCHIVE'].includes(
+      String(statusFilter || '').toUpperCase()
+    );
+
   const fetchAllData = async (startKey = null) => {
     // WEB-CANCEL-1: capture the handoff generation before any asynchronous work. A
     // successful approval-to-Scheduler handoff advances it, so a read started earlier
     // (e.g. an in-flight list page) is superseded and must not apply any of its results.
     const generation = fetchGenerationRef.current;
     const isSuperseded = () => generation !== fetchGenerationRef.current;
+    const terminalStatuses = ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DELETED', 'TRASH', 'ARCHIVE'];
+    const isActiveFilter = view === 'SCHEDULER' || !terminalStatuses.includes((statusFilter || '').toUpperCase());
+    let queryStatus = statusFilter;
+    if (statusFilter === 'ARCHIVE' || statusFilter === 'ARCHIVED') queryStatus = 'ARCHIVED';
+    if (statusFilter === 'TRASH' || statusFilter === 'DELETED') queryStatus = 'DELETED';
+
     try {
       setLoading(true);
       if (!startKey) {
         setSelectedIds([]); // Reset selection on fresh fetch
         setAllRequests([]); // Reset list on fresh fetch to prevent stale data mixing
+        if (!isActiveFilter) {
+          setClosedPoolCounts(prev => ({ ...prev, [queryStatus]: null }));
+        }
       }
       fetchStaffData();
       fetchClientData();
@@ -1233,20 +1256,17 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
           });
           return combined;
         });
-        setActivePoolSnapshot({
-          items: incoming,
-          complete: !data.lastKey,
-          loaded: true,
-        });
+        if (!data.lastKey && timeframeFilter === 'ALL') {
+          setActivePoolSnapshot({
+            items: incoming,
+            complete: true,
+            loaded: true,
+          });
+        } else {
+          setActivePoolSnapshot({ items: [], complete: false, loaded: false });
+        }
         setLastKey(data.lastKey || null);
       } else {
-        const terminalStatuses = ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DELETED', 'TRASH', 'ARCHIVE'];
-        const isActiveFilter = !terminalStatuses.includes(statusFilter.toUpperCase());
-
-        let queryStatus = statusFilter;
-        if (statusFilter === 'ARCHIVE' || statusFilter === 'ARCHIVED') queryStatus = 'ARCHIVED';
-        if (statusFilter === 'TRASH' || statusFilter === 'DELETED') queryStatus = 'DELETED';
-
         let data;
         if (isActiveFilter) {
           data = await getAdminRequests('ALL', startKey, timeframeFilter);
@@ -1267,30 +1287,45 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
         });
 
         if (isActiveFilter) {
-          if (!startKey && timeframeFilter === 'ALL') {
+          if (!startKey && !data.lastKey && timeframeFilter === 'ALL') {
             setActivePoolSnapshot({
               items: rawItems,
-              complete: !data.lastKey,
+              complete: true,
               loaded: true,
             });
-          } else if (startKey) {
-            setActivePoolSnapshot(prev => (prev.loaded ? { ...prev, complete: false } : prev));
+          } else {
+            setActivePoolSnapshot({ items: [], complete: false, loaded: false });
           }
-        } else if (!startKey && timeframeFilter === 'ALL') {
+        } else {
           setClosedPoolCounts(prev => ({
             ...prev,
-            [queryStatus]: !data.lastKey ? rawItems.filter(getFilterPredicate(queryStatus)).length : null,
+            [queryStatus]:
+              !startKey && !data.lastKey && timeframeFilter === 'ALL'
+                ? rawItems.filter(getFilterPredicate(queryStatus)).length
+                : null,
           }));
         }
 
         setLastKey(data.lastKey);
       }
     } catch (err) {
-      if (!isSuperseded()) setError("Failed to fetch data: " + err.message);
+      if (!isSuperseded()) {
+        if (isActiveFilter) {
+          setActivePoolSnapshot({ items: [], complete: false, loaded: false });
+        } else {
+          setClosedPoolCounts(prev => ({ ...prev, [queryStatus]: null }));
+        }
+        setError("Failed to fetch data: " + err.message);
+      }
     } finally {
       // A superseded read leaves loading to the newer operation that replaced it.
       if (!isSuperseded()) setLoading(false);
     }
+  };
+
+  const handleManualRefresh = () => {
+    invalidateCachedPoolCounts({ invalidateActive: true, invalidateClosed: true });
+    void fetchAllData();
   };
 
   /**
@@ -2954,6 +2989,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
         setSelectedIds([]);
         setBulkAction('');
         setBulkConfirmModal(null);
+        invalidateCachedPoolCounts({ invalidateActive: isViewingClosedPartition(), invalidateClosed: true });
         await fetchAllData();
       } catch (err) {
         showNotification(`Bulk ${bulkAction} failed: ` + err.message, "error");
@@ -2987,6 +3023,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       setSelectedIds([]);
       setBulkAction('');
       setBulkConfirmModal(null);
+      invalidateCachedPoolCounts({ invalidateActive: isViewingClosedPartition(), invalidateClosed: true });
       await fetchAllData();
     } catch (err) {
       showNotification("Bulk update failed: " + err.message, "error");
@@ -3046,6 +3083,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       setDecisionModal(null);
       setAdminNote('');
       setModalErrorCode(null);
+      invalidateCachedPoolCounts({ invalidateActive: isViewingClosedPartition(), invalidateClosed: true });
       await fetchAllData();
       if (type === 'APPROVE' && !resolveIds(item).jobId) {
         void refreshApprovedBookingReadiness({ ...item, status: 'APPROVED' });
@@ -3117,6 +3155,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       setLoading(true);
       await performAdminAction(pk, sk, action);
       showNotification(`Record successfully ${action.toLowerCase()}d.`, "success");
+      invalidateCachedPoolCounts({ invalidateActive: isViewingClosedPartition(), invalidateClosed: true });
       fetchAllData();
     } catch (err) {
       showNotification("Admin action failed: " + err.message, "error");
@@ -3225,7 +3264,12 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
         : item
       );
       setAllRequests(applyOptimisticStatus);
-      setActivePoolSnapshot(prev => (prev.loaded ? { ...prev, items: applyOptimisticStatus(prev.items) } : prev));
+      if (isViewingClosedPartition() || timeframeFilter !== 'ALL') {
+        setActivePoolSnapshot({ items: [], complete: false, loaded: false });
+      } else {
+        setActivePoolSnapshot(prev => (prev.loaded ? { ...prev, items: applyOptimisticStatus(prev.items) } : prev));
+      }
+      setClosedPoolCounts({});
 
       // Close modals if they are open for this item
       if (selectedPet?._originItem?.PK === req.PK) {
@@ -3274,8 +3318,12 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     try {
       setLoading(true);
       await purgeRecord(pk, sk);
-      // Remove row from local state immediately
+      // Remove row from local state immediately and recalculate closed Trash count
       setAllRequests(prev => prev.filter(r => !(r.PK === pk && r.SK === sk)));
+      setClosedPoolCounts(prev => ({
+        ...prev,
+        DELETED: typeof prev.DELETED === 'number' && !lastKey ? Math.max(0, prev.DELETED - 1) : null,
+      }));
       showNotification("Record permanently deleted.", "success");
       setPurgeModal(null);
     } catch (err) {
@@ -3343,6 +3391,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       setSelectedIds([]);
       setPurgeAnalysis(null);
       setBulkConfirmModal(null);
+      setClosedPoolCounts({});
       await fetchAllData();
     } catch (err) {
       showNotification("Bulk purge failed: " + err.message, "error");
@@ -3369,7 +3418,10 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   const closeCancellationDecision = () => {
     const wasOpen = !!cancellationDecisionTarget;
     setCancellationDecisionTarget(null);
-    if (wasOpen) fetchAllData();
+    if (wasOpen) {
+      invalidateCachedPoolCounts({ invalidateActive: isViewingClosedPartition(), invalidateClosed: true });
+      fetchAllData();
+    }
   };
 
   const handleAssignAction = async (item, workerId) => {
@@ -4944,7 +4996,18 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
 
           <div className="filter-group">
             <h4>Timeframe</h4>
-            <select value={timeframeFilter} onChange={(e) => setTimeframeFilter(e.target.value)} className="staff-select">
+            <select
+              value={timeframeFilter}
+              onChange={(e) => {
+                const nextTimeframe = e.target.value;
+                setTimeframeFilter(nextTimeframe);
+                setClosedPoolCounts({});
+                if (nextTimeframe !== 'ALL') {
+                  setActivePoolSnapshot({ items: [], complete: false, loaded: false });
+                }
+              }}
+              className="staff-select"
+            >
               <option value="ALL">All Time</option>
               <option value="DAILY">Daily</option>
               <option value="WEEKLY">Weekly</option>
@@ -5580,6 +5643,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                     { id: 'MEET_GREET_REQUIRED', label: 'Needs Meet & Greet' },
                     { id: 'BOOKING_QUEUE', label: 'Booking Queue' },
                     { id: 'QUOTED', label: 'Price Quotes' },
+                    { id: 'CANCELLATION_REQUESTED', label: 'Pending Cancellations' },
                     { id: 'APPROVED', label: 'Approved' },
                     { id: 'ASSIGNED', label: 'Scheduled with Staff' },
                     { id: 'COMPLETED', label: 'Visit Completed' },
@@ -5651,6 +5715,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                 </div>
                 {((searchQuery !== '') || (paymentStatusFilter !== 'ALL')) && (
                   <button
+                    type="button"
                     onClick={() => {
                       setSearchQuery('');
                       setPaymentStatusFilter('ALL');
@@ -5661,6 +5726,15 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
                     Reset Filters
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  className="button-secondary btn-small"
+                  style={{ height: '38px', borderRadius: '8px' }}
+                  aria-label="Refresh List"
+                >
+                  Refresh List
+                </button>
               </div>
               {selectedIds.length > 0 && (
                 <div className="bulk-toolbar">
