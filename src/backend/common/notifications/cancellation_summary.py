@@ -121,6 +121,17 @@ def from_visit_snapshots(parent, before, after, source='REQUEST'):
         return unknown(source)
 
 
+def for_cancelled_visit(job, source='VISIT'):
+    """A retry of one identified single-visit cancellation: the visit is CANCELLED and carries the
+    operation id, so its own date is exactly what that operation cancelled."""
+    if not isinstance(job, dict) or job.get('status') != 'CANCELLED' or _is_completed(job):
+        return unknown(source)
+    d = _visit_date(job)
+    if d is None:
+        return unknown(source)
+    return _summary('VISIT', source, [d], 0)
+
+
 def for_single_visit(job, prev_status, source='VISIT'):
     """One visit cancelled on its own (admin bulk on a JOB record)."""
     if not isinstance(job, dict):
