@@ -1,5 +1,14 @@
 # Current Project State
 
+**2026-12-17 Workspace and environment remediation (docs only, no production change):**
+- **Workspaces:** the primary checkout is `<PETCARE_REPO_ROOT>` (on `main`). Task worktrees live under its `.worktrees\` or under `<WORKTREE_ROOT>`. No worktrees under `%TEMP%`, `%USERPROFILE%\Desktop` or OneDrive. Placeholders are defined in [workspace-and-environment-guide.md](../operations/workspace-and-environment-guide.md) §A.
+- **Environments:** the legacy account named `usmissionhero-pet-sitting-app-dev` is **live production**; no PetCare Hero dev account exists; the destination production account is deployed and dormant, and the migration is paused.
+- **Startup checklist and mapping:** [workspace-and-environment-guide.md](../operations/workspace-and-environment-guide.md).
+- **Still outstanding:** the continuity pass for 2026-11-20 to 2026-12-15 (R1/R2 coordinated release, B1A/B1B merges, mobile builds) is recorded only in the owner's local release record; see the [December 11 checkpoint §13](december-11-delivery-checkpoint.md).
+- **Gates unchanged:** `CP5_SAVED_PLAN_STATUS=NEVER_APPLY`; `W1_PRODUCTION_RELEASE_AUTHORIZED=NO`; `W3C2_UNTARGETED_APPLY_ACTIVATES_W1=YES`. B2 merge and deploy remain blocked on `dynamodb:ConditionCheckItem`.
+
+---
+
 **2026-12-16 B1 functional acceptance closed with documented exceptions; pilot acceptance BLOCKED:** `B1_FUNCTIONAL_ACCEPTANCE_CLOSED_WITH_DOCUMENTED_EXCEPTIONS`.
 - **What ran:** one synthetic two-visit `tog_and_dogs` booking through intake, quote, approval, assignment, visit execution, cancellation deny and approve, notifications and calendar on web, Android 1.0.0 (5) and iPhone 1.0.0 (7). Backend source `main` `47d7046` (B1A #104, B1B #105).
 - **Backend held:** per-visit state, calendar cleanup of only the cancelled visit, one notification per recipient with no duplicates, tenant isolation, 0 Lambda errors.
