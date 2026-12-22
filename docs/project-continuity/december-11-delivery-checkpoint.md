@@ -1185,6 +1185,12 @@ acceptance in `test_tenant_alpha` proves the code path but not the Togs & Dogs c
 | Google Calendar sync/cleanup | Yes; `tog_and_dogs` provider configured (Alpha has none) | **Not yet** |
 | Payments | MANUAL_EXTERNAL route live (W3-C2, Alpha); Stripe sandbox only | Out of pilot DONE unless the owner adds it |
 
+*(B2 update 2026-12-16, PR #106, source only — the rows above are kept as written on 2026-11-20:
+Quotes — Partial: Android accepted-quote visibility verified, Android quote acceptance not verified.
+Visits Start/Complete — B2 schedule rules in source, not deployed; Partial: Android staff Start/Complete
+verified in CP4. Cancellation — Partial: Android owner denial and cancellation-pending visibility
+verified (CP5); Android approval and submission not verified. B1 results for `tog_and_dogs`: §20.2.)*
+
 ### 19.4 Updated critical path to 2026-12-11
 
 1. **Owner-run Android device smoke** of APK `cd5b800d…` (read-only; checklist in the 2026-11-20 build
@@ -1286,3 +1292,37 @@ Deferred: full visual redesign / design system (P2); AI Daily Operations Briefin
   multiple visits, concurrency). Production acceptance, after an approved deploy: one controlled
   synthetic same-day visit in its permitted window (refused before the window start, allowed inside it),
   with no production bypass or clock override.
+
+### 20.5 Progress (2026-12-17, verified)
+
+- PR #109 merged (`b3538ca`). PR #106: `main` merged in, §19.3 dated annotations, owner B2 decisions
+  and the independent-review corrections in source (see the B2 section of the operational-workflow
+  planning doc). **Not merge-ready:** atomic Start needs `dynamodb:ConditionCheckItem` (separately
+  approved IAM change, before any B2 deploy).
+- I-1 (portal booking admin notification) prepared as a separate source-only Draft PR; runtime needs
+  an intake release (W1 decision for intake; I-2 Terraform decoupling not started).
+- Antigravity: Phase 1 iOS navigation/lifecycle investigation (read-only) in progress. Codex:
+  independent review of #106.
+
+### 20.6 B2 cascade-path findings (P1, proposed; not implemented)
+
+Default-mode `cascade_status_to_job` (all callers except the cancellation decision) writes each
+linked visit unconditionally, preserves only `status == COMPLETED`, and creates a stub visit for a
+dangling id.
+- **Admin bulk CANCELLED** (`admin_handler` bulk status action): sets the booking CANCELLED, cancels
+  every non-COMPLETED visit including an in-progress one, deletes child calendar events except
+  `status == COMPLETED` (an in-progress visit's event is lost), and sends VISIT_CANCELLED keyed by
+  the booking's last `cancellation_request_id` (a stale cycle id can suppress the email; with none,
+  only a 5-minute window prevents duplicates).
+- **Review-handler CANCELLED** (`/admin/review`): same cascade, and its multi-day calendar cleanup
+  deletes every child event including COMPLETED visits'; same notification keying.
+- **Back to Approved** (`ASSIGNED -> APPROVED`): cascades visits to JOB_CREATED and removes the
+  worker, including an in-progress visit (which then can neither complete nor restart); COMPLETED
+  status is preserved but a race with completion can overwrite it; re-approval re-invokes job
+  creation (idempotency not verified here).
+- Proposed shared guard: one helper used by all three paths that refuses (409, before any booking
+  write, calendar call or notification) when a linked visit is in progress, and a default-mode
+  cascade write conditioned on the observed visit status, `attribute_exists(PK)` and no
+  `completed_at`; calendar cleanup protects completed and in-progress visits; direct cancellations
+  get their own notification cycle key. Regression tests: each path x {in progress, completed,
+  concurrent completion, dangling id, repeat action}. Separate PR after B2.

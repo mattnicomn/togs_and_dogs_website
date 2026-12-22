@@ -199,7 +199,14 @@ def test_missing_job_makes_parent_event_ambiguous_and_preserved(env):
     item['job_ids'] = ['j-missing', 'j2']
     env.table.put_item(Item=item)
     _set_job_event(env, 'j2', 'c4', 'evt-open')
-    b = body_of(decide('c4', 'APPROVE'))
+    # B2: a linked visit that cannot be found refuses the APPROVE outright.
+    refused = decide('c4', 'APPROVE')
+    assert refused['statusCode'] == 409 and body_of(refused)['code'] == ch.CODE_VISIT_STATE_UNKNOWN
+    assert _deleted_ids(env) == [] and env.req('c4')['status'] == 'CANCELLATION_REQUESTED'
+    # A JOB that disappears after the guard read (guard bypassed): calendar cleanup still
+    # treats the missing visit as ambiguous and keeps the parent's event.
+    with patch.object(ch, '_visits_in_progress', return_value=[]):
+        b = body_of(decide('c4', 'APPROVE'))
     assert _deleted_ids(env) == ['evt-open']
     assert env.req('c4')['google_event_id'] == 'evt-parent'
     codes = {w['code'] for w in b['warnings']}

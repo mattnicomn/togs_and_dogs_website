@@ -1335,3 +1335,125 @@ explicitly out of scope here.
 Audit and plan only. No files changed other than this planning document. No
 backend/Terraform/mobile source change, no tests added, no Stripe interaction, no
 production mutation.
+
+## B2 visit execution rules (2026-12-16, source only)
+
+Backend `common/visit_execution.py` is the single authority; `admin_handler` start/complete
+call it with the server clock (UTC) and the business timezone `America/New_York`.
+
+- Schedule per visit = business-local `occurrence_date` + window from
+  `shared/constants/service-types.json` (MORNING 06:30-09:30, MIDDAY 10:30-15:30,
+  EVENING 18:00-21:30). OVERNIGHT = 21:00 to 07:00 next day. No window, legacy, ANYTIME or
+  AFTERNOON = the whole business day. DST is handled by the timezone rules.
+- Start: refused before the window start (409 `VISIT_NOT_YET_STARTABLE`); during the window =
+  `ON_TIME`; at or after the window end = allowed as `LATE` with a warning. `start_timing` is
+  stored on the JOB and in the audit entry.
+- Complete: needs ASSIGNED and a recorded `started_at` (409 `VISIT_NOT_STARTED`), including
+  legacy single-visit bookings. Conditional write; a concurrent duplicate is an idempotent
+  replay. Appends a `JOB_COMPLETED` audit entry. `started_at` / `completed_at` are tz-aware UTC
+  and never overwritten.
+- Refused: completed (`VISIT_ALREADY_COMPLETED`), cancelled (`VISIT_CANCELLED`), not assigned
+  (`VISIT_NOT_ASSIGNED`), unreadable schedule (`VISIT_SCHEDULE_UNKNOWN`). Previously 400.
+- Exact JOB selection, role and tenant checks are unchanged. No minimum duration, no overrides.
+- Reads add `execution` (UTC instants + business-local labels) and `start_timing` per visit.
+  Web `VisitExecutionPanel` and Android `RequestDetailScreen` read only these server values
+  (`visitExecution.js/.ts`, shared case table `shared/fixtures/visit-execution-ui-cases.json`);
+  device timezone is never used. The server re-checks every action.
+- Open decisions (not implemented): whole-day rule for legacy/ANYTIME services; any cutoff
+  for late starts (none applied); starting on a later date after a missed visit (allowed as
+  LATE today); parent booking status wording while a visit is started.
+  *(2026-12-17: the list above is preserved as written on 2026-12-16; the owner's decisions follow.)*
+- Adopted owner decisions (2026-12-17), to be implemented in source on this PR:
+  - Cancellation pending: a new start is refused (409 `VISIT_CANCELLATION_PENDING`); an
+    already-started visit can still be completed. Cancellation APPROVE is refused while a visit
+    is in progress (409 `CANCELLATION_VISIT_IN_PROGRESS`); DENY is unaffected.
+  - ANYTIME and legacy: the whole business-local date, with the existing exact-visit identity
+    rules for ambiguous legacy records.
+  - Late starts: allowed and recorded (`LATE`, visible as "Late start") only through the
+    scheduled business-local date. A service window that crosses midnight (fixed OVERNIGHT) may
+    start until its configured end time on the following day (from the visit or the service
+    configuration; not hardcoded). Later starts are refused (409 `VISIT_START_DATE_PASSED`); no
+    automatic rollover and no bypass. Missed visits wait for the B4 correction workflow.
+  - Terminology: a started visit shows as "In Progress" (display only; no stored status change).
+  - Known limit: the parent cancellation check and the visit write are not one transaction (an
+    atomic check needs `dynamodb:ConditionCheckItem`, not granted to the Lambda role); the APPROVE
+    in-progress guard keeps a racing start from being cancelled mid-visit.
+
+### B2 independent review round (2026-12-17, source only)
+
+The "Known limit" bullet above is superseded: the read-based check was not equivalent to atomicity.
+
+- **Start atomicity (review finding 1, OPEN until deployed with IAM):** Start is now one
+  `TransactWriteItems` call: the conditional visit update plus a `ConditionCheck` on the parent
+  booking (exists, same tenant tag, not `CANCELLATION_REQUESTED`, not `CANCELLED`). Nothing else is
+  written. Offline (moto) tests cover both orderings: a request landing before the start's write
+  aborts it with no partial write; a start that committed first blocks approval until the visit
+  completes. **Dependency:** DynamoDB authorizes a `ConditionCheck` operand only with
+  `dynamodb:ConditionCheckItem` (AWS "Using IAM with DynamoDB transactions"); the
+  `dynamodb:TransactWriteItems` entry in `modules/iam/main.tf` grants nothing by itself. Smallest
+  change: add `dynamodb:ConditionCheckItem` to the existing `dynamodb_access` statement (data table
+  ARN only), applied as a separately approved IAM-only targeted change BEFORE any B2 admin deploy.
+  Without it every Start fails with AccessDenied, so it blocks B2 merge/deploy readiness.
+- **In-progress cancellation (finding 2):** APPROVE is refused before any booking write, calendar
+  cleanup or notification while a linked visit is started and not completed
+  (`CANCELLATION_VISIT_IN_PROGRESS`); an unreadable or malformed linked visit fails safe
+  (`CANCELLATION_VISIT_STATE_UNKNOWN`). Visits come from the booking's `job_ids` (the same set the
+  cascade uses); reads use the cascade's read path (eventually consistent). Completing the last visit
+  while a cancellation is pending no longer rolls the booking up to COMPLETED, and the rollup status
+  write is conditioned on the status it read, so a concurrent decision wins.
+- **Start deadline (finding 3):** exclusive, at the later of the next business-local midnight and a
+  cross-midnight window's configured end (America/New_York); tested 1 s before, at and 1 s after,
+  including both 2026 DST changes and an overnight across the March change. A started visit may
+  complete after midnight.
+- **Malformed schedules (finding 4):** an unrecognized window id, a non-string window, a windowed
+  service (`selectable_windows`) without its window, a window the service does not offer, or a fixed
+  service with unreadable times is `VISIT_SCHEDULE_UNKNOWN`, never a whole day. Legacy services,
+  ANYTIME/AFTERNOON and unknown historical services without a window keep the whole business date.
+- **Midday window mismatch (finding 5, not changed):** `shared/constants/service-types.json` MIDDAY
+  is 10:30-15:30 (also MORNING 06:30-09:30, EVENING 18:00-21:30). Booking forms (web `IntakeForm`,
+  Android `IntakeScreen`), job `start_time` and canonical calendar timing use these values, and so
+  does B2. The web owner dashboard (`AdminDashboard.jsx`, two label maps) and the web customer portal
+  (`ClientPortal.jsx`) still show legacy labels: Morning 7-10 AM, Midday 10 AM-2 PM, Afternoon
+  2-5 PM, Evening 5-8 PM. Non-canonical legacy calendar timing uses `WINDOW_START_HOURS` (Midday
+  11:00). Android detail showed "Anytime" for a Midday visit (B1 A12). Effect at Eastern times on a
+  MIDDAY visit date: 10:00 refused (not yet), 10:30 on time, 14:00 on time, 15:30 allowed with Late
+  start. Owner decision needed on the customer-facing commitment before B3/B4 label fixes.
+- **Other cancel/reset paths (not changed here, P1):** see the B2 cascade-path findings in the
+  December 11 checkpoint §20.6.
+
+### B2 cancellation read corrections (Codex review of `_visits_in_progress`, 2026-12-17, source only)
+
+Supersedes the read-path and "missing visit" wording of finding 2 above.
+- Each linked visit is read with a strongly consistent read. The linked set is `job_ids` plus a
+  singular legacy `job_id` not already in it. A booking with neither (or an empty `job_ids`) is a
+  genuine parent-only legacy booking and stays approvable.
+- `CANCELLATION_VISIT_STATE_UNKNOWN` (409, before any write, audit, SMS, notification or calendar
+  call) when: the booking has no verifiable owner; `job_ids` is not a list/set; an id is not a
+  non-empty token (`[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}`, so no whitespace or key delimiter); a read
+  fails; a read returns no item; or a visit's tenant tag is NULL, empty or malformed.
+- A visit verifiably owned by another tenant is a confirmed unrelated record: it never blocks, and
+  the cascade and calendar cleanup never change it. Client-facing messages name no tenant.
+- The APPROVE decision write is additionally conditioned on the `job_ids` / `job_id` values the
+  guard checked (or their absence), so a link added after the guard read is reconciled as
+  `CANCELLATION_STATE_CHANGED` with nothing applied.
+- Ordering: a start cannot commit while the booking is `CANCELLATION_REQUESTED` (the start
+  transaction's parent `ConditionCheck`), and any start that committed before the request is seen by
+  the strongly consistent read. Remaining races are listed in the PR #106 report; the default-mode
+  cascade paths stay P1 (§20.6).
+- **One linked-visit contract (final integrity review):** `common/visit_links.py` resolves a
+  booking's visits as `job_ids` (stored order, duplicates removed) plus a distinct legacy `job_id`,
+  the same set the job handler's idempotency guard uses. The APPROVE guard, the cancellation cascade
+  (`require_existing`) and calendar cleanup all use it; previously the cascade and calendar cleanup
+  ignored a `job_id` that was not in `job_ids`, so such a visit stayed open and a completed legacy
+  single visit could lose its calendar event. Unverifiable links make the cascade write nothing and
+  calendar cleanup keep every event. Default-mode cascade callers are unchanged.
+- **Booking tenant pinned:** both decision writes are conditioned on the observed `company_id`
+  (still the same value, or still absent for a legacy primary-tenant booking), so a concurrent
+  retag applies nothing and no ownership is assigned to an untagged record.
+
+### Android parity corrections (CP4/CP5 evidence)
+- Verified on Android: owner cancellation denial (CP5), cancellation-pending visibility,
+  staff Start/Complete (CP4), accepted-quote visibility.
+- Not verified on Android: cancellation approval, cancellation submission, quote acceptance.
+- B4 validation planning: evaluate native Android UI automation (Maestro or Espresso against
+  the local SDK emulator) as part of B4; no framework installed yet. B3/B4 scope unchanged.
