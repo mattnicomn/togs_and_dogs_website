@@ -64,7 +64,9 @@ export const quoteFingerprint = (r: any): string =>
 const QUOTE_KEYS = [
   'quote_status', 'quote_revision', 'quote_amount_cents', 'currency', 'deposit_amount_cents',
   'payment_requirement', 'quote_notes_client', 'quote_notes_internal', 'internal_pricing_notes',
-  'quote_sent_at', 'quote_accepted_at',
+  'quote_sent_at', 'quote_accepted_at', 'quote_accepted_revision',
+  'quote_declined_at', 'quote_declined_revision', 'quote_declined_reason_client',
+  'payment_status', 'amount_paid_cents', 'workflow_type',
 ];
 
 /** True when a record actually carries canonical quote state (not an incomplete list item). */

@@ -37,6 +37,16 @@ export interface PetRequest {
   internal_pricing_notes?: string | null;
   quote_sent_at?: string | null;
   quote_accepted_at?: string | null;
+  quote_accepted_revision?: number | null;
+  quote_declined_at?: string | null;
+  quote_declined_revision?: number | null;
+  quote_declined_reason_client?: string | null;
+  amount_paid_cents?: number | null;
+  workflow_type?: string | null;
+  visit_notes?: string | null;
+  completed_at?: string | null;
+  completed_by?: string | null;
+  completed_count?: number | null;
 }
 
 /** S1: body of PATCH /admin/requests/{id}/quote (hard allowlist; integer cents). */

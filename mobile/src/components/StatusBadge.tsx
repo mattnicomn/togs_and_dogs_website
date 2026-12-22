@@ -1,20 +1,31 @@
 import React from 'react';
 import { StyleSheet, View, Text } from 'react-native';
 import { REQUEST_STATUSES } from '../contracts/generatedContracts';
+import { evaluateQuoteStage } from '../utils/bookingWorkflow';
 
 interface StatusBadgeProps {
   status: string;
+  request?: any;
 }
 
-export const StatusBadge: React.FC<StatusBadgeProps> = ({ status }) => {
+export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, request }) => {
   const normalizedStatus = (status || '').toUpperCase();
+  const quoteInfo = request ? evaluateQuoteStage(request) : null;
   const contractLabel = REQUEST_STATUSES.statuses[normalizedStatus as keyof typeof REQUEST_STATUSES.statuses]?.label;
   
   let badgeStyles = styles.badgeNew;
   let textStyles = styles.textNew;
   let label = (contractLabel || normalizedStatus || 'PENDING REVIEW').toUpperCase().replace(/_/g, ' ');
 
-  if (normalizedStatus === 'APPROVED') {
+  if ((normalizedStatus === 'QUOTE_SENT' || normalizedStatus === 'QUOTED') && quoteInfo?.isCurrentAccepted) {
+    badgeStyles = styles.badgeApproved;
+    textStyles = styles.textApproved;
+    label = 'QUOTE ACCEPTED';
+  } else if ((normalizedStatus === 'QUOTE_SENT' || normalizedStatus === 'QUOTED') && quoteInfo?.stage === 'QUOTE_DECLINED') {
+    badgeStyles = styles.badgeCancelled;
+    textStyles = styles.textCancelled;
+    label = 'QUOTE DECLINED';
+  } else if (normalizedStatus === 'APPROVED') {
     badgeStyles = styles.badgeApproved;
     textStyles = styles.textApproved;
     label = (REQUEST_STATUSES.statuses.APPROVED?.label || 'APPROVED').toUpperCase();

@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import '../Portal.css';
 import { createPaymentSession, sendPaymentEmail } from '../api/client';
+import * as apiClient from '../api/client';
+const resolveGetAdminRequest = () =>
+  Object.prototype.hasOwnProperty.call(apiClient, 'getAdminRequest') && typeof apiClient.getAdminRequest === 'function'
+    ? apiClient.getAdminRequest
+    : null;
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels';
 import { formatBookingWindow, resolvePaymentBadge } from '../utils/bookingDisplay';
 import AdminQuoteEditor from './AdminQuoteEditor';
@@ -16,7 +21,27 @@ const initialPaymentAmountFor = (pet) => {
     : (pet.quote_amount ? parseFloat(pet.quote_amount).toFixed(2) : '');
 };
 
-const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation, userRole, staffList = [], onAssign, onAddPet, onPaymentSessionCreated, onQuoteUpdated }) => {
+const normalizeIdentity = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
+
+const canViewerReadCompletionNote = (userRole, userEmail, originItem, jobItem) => {
+  if (userRole === 'owner' || userRole === 'admin') return true;
+  if (userRole !== 'staff') return false;
+  if (userEmail === null) return false;
+  const viewer = normalizeIdentity(userEmail);
+  const jobWorker = normalizeIdentity(jobItem?.worker_id || jobItem?.assigned_sitter_id);
+  const parentWorker = normalizeIdentity(originItem?.worker_id || originItem?.assigned_sitter_id);
+  const assignedWorker = jobWorker || parentWorker;
+  const completedBy = normalizeIdentity(jobItem?.completed_by || originItem?.completed_by);
+  if (viewer) {
+    if (assignedWorker) return assignedWorker === viewer;
+    if (completedBy) return completedBy === viewer;
+    return false;
+  }
+  if (jobWorker && parentWorker && jobWorker !== parentWorker) return false;
+  return userEmail === undefined;
+};
+
+const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation, userRole, userEmail, staffList = [], onAssign, onAddPet, onPaymentSessionCreated, onQuoteUpdated }) => {
   const [activeTab, setActiveTab] = useState('overview');
   const [isEditing, setIsEditing] = useState(false);
   const [selectedStatus, setSelectedStatus] = useState((pet._originItem?.status || '').toUpperCase());
@@ -43,6 +68,49 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
 
   // Release 12R: Stripe payment session states
   const [paymentAmount, setPaymentAmount] = useState(() => initialPaymentAmountFor(pet));
+  const [hydratedCompletionState, setHydratedCompletionState] = useState(null);
+
+  const originReqId = pet._originItem?.request_id || (String(pet._originItem?.PK || '').startsWith('REQ#') ? String(pet._originItem.PK).slice(4) : null);
+  const originClientId = pet._originItem?.client_id || (String(pet._originItem?.SK || '').startsWith('CLIENT#') ? String(pet._originItem.SK).slice(7) : null);
+  const originStatusUpper = String(pet._originItem?.status || '').toUpperCase();
+  const canReadCompletionNotes = canViewerReadCompletionNote(userRole, userEmail, pet._originItem, null);
+  const completionHydrationKey = `${originReqId || ''}:${originClientId || ''}:${originStatusUpper}`;
+
+  useEffect(() => {
+    let active = true;
+    const fetchDetail = resolveGetAdminRequest();
+    if (
+      !canReadCompletionNotes ||
+      !originReqId ||
+      !originClientId ||
+      pet._originItem?.job_completion_summary ||
+      !fetchDetail ||
+      !['COMPLETED', 'CANCELLED', 'ARCHIVED'].includes(originStatusUpper)
+    ) {
+      return undefined;
+    }
+    Promise.resolve(fetchDetail(originReqId, originClientId))
+      .then((detail) => {
+        if (!active) return;
+        if (detail?.job_completion_summary) {
+          setHydratedCompletionState({
+            key: completionHydrationKey,
+            summary: detail.job_completion_summary,
+          });
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep existing parent view if detail read fails
+      });
+    return () => {
+      active = false;
+    };
+  }, [canReadCompletionNotes, completionHydrationKey, originReqId, originClientId, originStatusUpper, pet._originItem?.job_completion_summary]);
+
+  const matchedHydratedSummary =
+    hydratedCompletionState?.key === completionHydrationKey ? hydratedCompletionState.summary : null;
+  const effectiveCompletionSummary =
+    pet._originItem?.job_completion_summary || (canReadCompletionNotes ? matchedHydratedSummary : null);
   const [isGeneratingLink, setIsGeneratingLink] = useState(false);
   const [paymentError, setPaymentError] = useState('');
   const [showConfirmPaymentGen, setShowConfirmPaymentGen] = useState(false);
@@ -409,15 +477,33 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
 
             {/* R2: per-visit Start / Complete (owner, admin, staff; server-enforced ownership). */}
             {pet._originItem && EXECUTABLE_REQUEST_STATUSES.includes(String(pet._originItem.status || '').toUpperCase()) && (
-              <VisitExecutionPanel request={pet._originItem} userRole={userRole} />
+              <VisitExecutionPanel
+                request={pet._originItem}
+                userRole={userRole}
+                onChanged={() => {
+                  const fetchDetail = resolveGetAdminRequest();
+                  if (canReadCompletionNotes && originReqId && originClientId && fetchDetail) {
+                    Promise.resolve(fetchDetail(originReqId, originClientId))
+                      .then((detail) => {
+                        if (detail?.job_completion_summary) {
+                          setHydratedCompletionState({
+                            key: completionHydrationKey,
+                            summary: detail.job_completion_summary,
+                          });
+                        }
+                      })
+                      .catch(() => {});
+                  }
+                }}
+              />
             )}
 
             {/* Release 8Z: CareCard Visit Schedule Breakdown */}
-            {pet._originItem?.job_completion_summary && (
+            {canReadCompletionNotes && effectiveCompletionSummary && (
               <section className="card-section" style={{ marginTop: '24px' }}>
-                <h3>Visit Schedule ({pet._originItem.job_completion_summary.completed}/{pet._originItem.job_completion_summary.total} completed)</h3>
+                <h3>Visit Schedule ({effectiveCompletionSummary.completed}/{effectiveCompletionSummary.total} completed)</h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
-                  {pet._originItem.job_completion_summary.jobs.map((job, idx) => {
+                  {effectiveCompletionSummary.jobs.map((job, idx) => {
                     const isDone = job.status === 'COMPLETED';
                     return (
                       <div key={job.job_id || idx} className="content-box" style={{
@@ -441,7 +527,7 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
                             <p style={{ margin: '2px 0' }}>
                               <strong>Completed At:</strong> {job.completed_at ? new Date(job.completed_at).toLocaleString() : 'N/A'}
                             </p>
-                            {job.visit_notes && (
+                            {job.visit_notes && canViewerReadCompletionNote(userRole, userEmail, pet._originItem, job) && (
                               <div style={{
                                 marginTop: '8px',
                                 padding: '10px',
@@ -470,35 +556,42 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
             )}
 
             {/* Completion Notes Section */}
-            {pet._originItem && pet._originItem.status === 'COMPLETED' && (
-              <section className="card-section" style={{ marginTop: '24px' }}>
-                <h3>Visit Completion Info</h3>
-                <div className="content-box">
-                  <p><strong>Completed By:</strong> {pet._originItem.completed_by || 'Unknown'}</p>
-                  <p><strong>Completed At:</strong> {pet._originItem.completed_at 
-                    ? new Date(pet._originItem.completed_at).toLocaleString('en-US', { 
-                        month: 'short', day: 'numeric', year: 'numeric', 
-                        hour: 'numeric', minute: '2-digit', hour12: true 
-                      })
-                    : 'Not recorded'}</p>
-                  <div style={{ marginTop: '12px' }}>
-                    <strong>Visit Notes:</strong>
-                    <p style={{ 
-                      whiteSpace: 'pre-wrap', 
-                      marginTop: '6px', 
-                      padding: '12px', 
-                      background: 'var(--bg-muted, #f8f9fa)', 
-                      borderRadius: '6px', 
-                      border: '1px solid var(--border-soft, #e9ecef)',
-                      color: 'var(--text-main, #212529)',
-                      fontStyle: pet._originItem.visit_notes ? 'normal' : 'italic'
-                    }}>
-                      {pet._originItem.visit_notes || 'No completion notes provided'}
-                    </p>
+            {canReadCompletionNotes && pet._originItem && pet._originItem.status === 'COMPLETED' && (() => {
+              const childNotes = (effectiveCompletionSummary?.jobs || [])
+                .filter((j) => typeof j?.visit_notes === 'string' && j.visit_notes.trim().length > 0 && canViewerReadCompletionNote(userRole, userEmail, pet._originItem, j))
+                .map((j, idx) => `${j.occurrence_date || `Visit ${j.occurrence_index || idx + 1}`}: ${j.visit_notes.trim()}`)
+                .join('\n');
+              const resolvedVisitNotes = pet._originItem.visit_notes || childNotes;
+              return (
+                <section className="card-section" style={{ marginTop: '24px' }}>
+                  <h3>Visit Completion Info</h3>
+                  <div className="content-box">
+                    <p><strong>Completed By:</strong> {pet._originItem.completed_by || 'Unknown'}</p>
+                    <p><strong>Completed At:</strong> {pet._originItem.completed_at 
+                      ? new Date(pet._originItem.completed_at).toLocaleString('en-US', { 
+                          month: 'short', day: 'numeric', year: 'numeric', 
+                          hour: 'numeric', minute: '2-digit', hour12: true 
+                        })
+                      : 'Not recorded'}</p>
+                    <div style={{ marginTop: '12px' }}>
+                      <strong>Visit Notes:</strong>
+                      <p style={{ 
+                        whiteSpace: 'pre-wrap', 
+                        marginTop: '6px', 
+                        padding: '12px', 
+                        background: 'var(--bg-muted, #f8f9fa)', 
+                        borderRadius: '6px', 
+                        border: '1px solid var(--border-soft, #e9ecef)',
+                        color: 'var(--text-main, #212529)',
+                        fontStyle: resolvedVisitNotes ? 'normal' : 'italic'
+                      }}>
+                        {resolvedVisitNotes || 'No completion notes provided'}
+                      </p>
+                    </div>
                   </div>
-                </div>
-              </section>
-            )}
+                </section>
+              );
+            })()}
 
             {/* Release 9A: Archive Info */}
             {pet._originItem && pet._originItem.status === 'ARCHIVED' && (

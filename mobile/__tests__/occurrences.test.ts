@@ -1,4 +1,9 @@
-import { projectOccurrences, resolveActionJobId } from '../src/utils/occurrences';
+import {
+  areAllLinkedVisitsCompleted,
+  projectOccurrences,
+  resolveActionJobId,
+  resolveLinkedVisitIds,
+} from '../src/utils/occurrences';
 
 const parent = (jobs?: any[], extra: any = {}) => ({
   request_id: 'req', client_id: 'client', client_name: 'Client', pet_name: 'Pet', service_type: 'CHECK_IN',
@@ -61,5 +66,51 @@ describe('E3B.1 action identity resolution', () => {
     expect(resolveActionJobId(req, null, null)).toEqual({ jobId: 'legacy', error: null });
     expect(resolveActionJobId(req, { job_id: 'other', request_id: 'req', status: 'ASSIGNED', legacy: true }, null).jobId).toBeNull();
     expect(resolveActionJobId(parent(undefined, { job_ids: ['a', 'b'] }) as any, null, null).jobId).toBeNull();
+  });
+});
+
+describe('AG-3 shared linked-visit contract (resolveLinkedVisitIds & areAllLinkedVisitsCompleted)', () => {
+  it('preserves job_ids order, deduplicates IDs, and appends a distinct legacy job_id', () => {
+    expect(resolveLinkedVisitIds({})).toEqual([]);
+    expect(resolveLinkedVisitIds({ job_id: 'legacy-1' })).toEqual(['legacy-1']);
+    expect(resolveLinkedVisitIds({ job_ids: ['v1', 'v2', 'v1'], job_id: 'v1' })).toEqual(['v1', 'v2']);
+    expect(resolveLinkedVisitIds({ job_ids: ['v1', 'v2'], job_id: 'legacy-extra' })).toEqual(['v1', 'v2', 'legacy-extra']);
+  });
+
+  it('returns null (unverifiable) when job_ids is non-array or any ID violates VISIT_ID_RE', () => {
+    expect(resolveLinkedVisitIds(null)).toBeNull();
+    expect(resolveLinkedVisitIds({ job_ids: 'not-an-array' })).toBeNull();
+    expect(resolveLinkedVisitIds({ job_ids: ['valid-1', ''] })).toBeNull();
+    expect(resolveLinkedVisitIds({ job_ids: ['valid-1', 'bad#hash'] })).toBeNull();
+    expect(resolveLinkedVisitIds({ job_ids: ['valid-1'], job_id: ' leading-space' })).toBeNull();
+    expect(projectOccurrences(parent(undefined, { job_ids: ['bad#id'] }) as any)[0]).toMatchObject({
+      job_id: '',
+      actionBlocked: true,
+    });
+    expect(resolveActionJobId(parent(undefined, { job_id: 'bad#id' }) as any, null, null).jobId).toBeNull();
+  });
+
+  it('never asserts all linked visits completed from empty, incomplete, or unverifiable collections', () => {
+    expect(areAllLinkedVisitsCompleted(parent(undefined, {}))).toBe(false);
+    expect(areAllLinkedVisitsCompleted(parent(undefined, { job_ids: 'malformed' }))).toBe(false);
+    expect(
+      areAllLinkedVisitsCompleted(
+        parent([{ job_id: 'v1', request_id: 'req', status: 'COMPLETED' }], {
+          job_ids: ['v1'],
+          job_id: 'v2-legacy',
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      areAllLinkedVisitsCompleted(
+        parent(
+          [
+            { job_id: 'v1', request_id: 'req', status: 'COMPLETED' },
+            { job_id: 'v2-legacy', request_id: 'req', status: 'COMPLETED' },
+          ],
+          { job_ids: ['v1'], job_id: 'v2-legacy' },
+        ),
+      ),
+    ).toBe(true);
   });
 });

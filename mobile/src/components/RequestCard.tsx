@@ -4,13 +4,14 @@ import { useNavigation } from '@react-navigation/native';
 import { PetRequest, Staff } from '../types';
 import { StatusBadge } from './StatusBadge';
 import { ConfirmationModal } from './ConfirmationModal';
-import { reviewRequest, assignWorker } from '../api/client';
+import { reviewRequest, assignWorker, getAdminRequest } from '../api/client';
 import { useAuth } from '../auth/useAuth';
 import { COLORS } from '../theme/colors';
 import { StaffPickerSheet } from './StaffPickerSheet';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
-import { approvalConfirmation, bookingPetLabel } from '../utils/bookingWorkflow';
+import { approvalConfirmation, bookingPetLabel, canOfferApproval, evaluateQuoteStage } from '../utils/bookingWorkflow';
 import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
+import { resolveLinkedVisitIds } from '../utils/occurrences';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -79,12 +80,22 @@ export const RequestCard: React.FC<RequestCardProps> = ({
     try {
       await reviewRequest(request.request_id, request.client_id, 'APPROVED');
       setActiveModal(null);
+      let nextRecord: PetRequest = {
+        ...request,
+        status: 'APPROVED',
+      };
+      if (typeof getAdminRequest === 'function') {
+        try {
+          const fresh = await getAdminRequest(request.request_id, request.client_id);
+          if (fresh && fresh.request_id === request.request_id && fresh.client_id === request.client_id) {
+            nextRecord = fresh;
+          }
+        } catch {
+          setMutationError('Booking approved, but latest visit details could not be refreshed automatically.');
+        }
+      }
       if (onApproveSuccess) {
-        const updated: PetRequest = {
-          ...request,
-          status: 'APPROVED',
-        };
-        onApproveSuccess(updated);
+        onApproveSuccess(nextRecord);
       }
     } catch (error: any) {
       setActiveModal(null);
@@ -93,6 +104,16 @@ export const RequestCard: React.FC<RequestCardProps> = ({
         // Safe redirect/session purge if token is expired/unauthorized
         await logout();
       } else {
+        if (typeof getAdminRequest === 'function' && (error?.status === 409 || error?.status === 400)) {
+          try {
+            const fresh = await getAdminRequest(request.request_id, request.client_id);
+            if (fresh && fresh.request_id === request.request_id && onApproveSuccess) {
+              onApproveSuccess(fresh);
+            }
+          } catch {
+            // Keep original refusal visible below
+          }
+        }
         setMutationError(msg || 'An error occurred during approval.');
       }
     } finally {
@@ -102,7 +123,8 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   };
 
   const handleAssignPress = () => {
-    const jobId = request.job_id || (request.job_ids && request.job_ids.length > 0 ? request.job_ids[0] : null);
+    const linkedIds = resolveLinkedVisitIds(request);
+    const jobId = linkedIds && linkedIds.length > 0 ? linkedIds[0] : null;
     if (!jobId) {
       setMutationError("This booking is still initializing and cannot be assigned yet.");
       return;
@@ -173,12 +195,22 @@ export const RequestCard: React.FC<RequestCardProps> = ({
     }
   };
 
-  const isPending = request.status === 'PENDING_REVIEW';
+  const canApproveCard = canManage && canOfferApproval(request);
+  const quoteStage = evaluateQuoteStage(request);
   const isApproved = request.status === 'APPROVED';
   const isAssigned = ['ASSIGNED', 'SCHEDULED', 'JOB_CREATED'].includes(request.status);
   const petDisplay = formatBookingPetDisplay(request);
   const windowDisplay = formatBookingWindow(request);
   const hasExplicitWindow = windowDisplay !== 'Schedule not specified';
+  const savedCompletionNotes = canManage
+    ? (request.job_completion_summary?.jobs || [])
+        .filter((j) => typeof j?.visit_notes === 'string' && j.visit_notes.trim().length > 0)
+        .map((j, idx) => ({
+          key: j.job_id || String(idx),
+          date: j.occurrence_date,
+          note: j.visit_notes!.trim(),
+        }))
+    : [];
 
   return (
     <View style={styles.cardWrapper}>
@@ -196,7 +228,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
             <Text style={styles.clientName}>{request.client_name}</Text>
             <Text style={styles.petText}>🐾 {petDisplay}</Text>
           </View>
-          <StatusBadge status={request.status} />
+          <StatusBadge status={request.status} request={request} />
         </View>
 
         <View style={styles.details}>
@@ -220,6 +252,12 @@ export const RequestCard: React.FC<RequestCardProps> = ({
             <View style={styles.row}>
               <Text style={styles.label}>Staff:</Text>
               <Text style={styles.value}>👤 {request.worker_name || request.assigned_sitter}</Text>
+            </View>
+          ) : null}
+          {canManage && quoteStage.label ? (
+            <View style={styles.row}>
+              <Text style={styles.label}>Quote:</Text>
+              <Text style={styles.value}>{quoteStage.label}</Text>
             </View>
           ) : null}
         </View>
@@ -249,13 +287,28 @@ export const RequestCard: React.FC<RequestCardProps> = ({
               </View>
             )}
 
+            {canManage && (savedCompletionNotes.length > 0 || request.visit_notes) && (
+              <View style={styles.instructionsContainer}>
+                <Text style={styles.instructionLabel}>Completion Notes:</Text>
+                {savedCompletionNotes.length > 0 ? (
+                  savedCompletionNotes.map((entry) => (
+                    <Text key={entry.key} style={styles.instructionText}>
+                      {entry.date ? `${entry.date}: ` : ''}{entry.note}
+                    </Text>
+                  ))
+                ) : (
+                  <Text style={styles.instructionText}>{request.visit_notes}</Text>
+                )}
+              </View>
+            )}
+
             {mutationError && (
               <View style={styles.errorContainer}>
                 <Text style={styles.errorText}>⚠️ {mutationError}</Text>
               </View>
             )}
 
-            {isPending && canManage && (
+            {canApproveCard && (
               <TouchableOpacity
                 style={styles.approveBtn}
                 onPress={() => setActiveModal('approve')}
