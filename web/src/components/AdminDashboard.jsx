@@ -25,6 +25,7 @@ import { deriveTenantPresentation, updateDocumentTitle, DEFAULT_BRANDING } from 
 
 import MasterScheduler from './MasterScheduler';
 import CareCard from './CareCard';
+import VisitContractQueuesPanel from './VisitContractQueuesPanel';
 import UserProfile from './UserProfile';
 import DatePickerGrid from './DatePickerGrid';
 import ClientDetailDrawer from './ClientDetailDrawer';
@@ -653,6 +654,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
   const [closedPoolCounts, setClosedPoolCounts] = useState({});
   const [initializingRequestIds, setInitializingRequestIds] = useState({});
   const [menuPosition, setMenuPosition] = useState(null);
+  const [visitContractRefreshKey, setVisitContractRefreshKey] = useState(0);
 
   const computeActionsMenuPosition = useCallback((triggerEl, itemCount = 5) => {
     if (!triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') {
@@ -1236,6 +1238,7 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
       if (!startKey) {
         setSelectedIds([]); // Reset selection on fresh fetch
         setAllRequests([]); // Reset list on fresh fetch to prevent stale data mixing
+        setVisitContractRefreshKey((n) => n + 1);
         if (!isActiveFilter) {
           setClosedPoolCounts(prev => ({ ...prev, [queryStatus]: null }));
         }
@@ -3463,7 +3466,30 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
     }
   };
 
-  const handleSelectPet = async (item) => {
+  const handleSelectPet = async (rawItem) => {
+    let item = rawItem;
+    if (rawItem?._fromContractQueue && rawItem.request_id && rawItem.client_id) {
+      const fetchSingle = resolveOptionalGetAdminRequest();
+      if (fetchSingle) {
+        try {
+          setLoading(true);
+          const fresh = await fetchSingle(rawItem.request_id, rawItem.client_id);
+          if (fresh && (fresh.request_id === rawItem.request_id || getRequestId(fresh) === rawItem.request_id)) {
+            item = {
+              ...rawItem,
+              ...fresh,
+              PK: fresh.PK || rawItem.PK,
+              SK: fresh.SK || rawItem.SK,
+              _selectedJobId: rawItem._selectedJobId || null,
+            };
+          }
+        } catch {
+          // Fall back to the contract queue summary item below
+        } finally {
+          setLoading(false);
+        }
+      }
+    }
     // Release 4B: Load multiple PET# records when pet_ids array exists.
     // Falls back to single pet_id, then request pets array, then legacy pet_names.
     const petIds = item.pet_ids || (item.pet_id ? [item.pet_id] : []);
@@ -5111,6 +5137,15 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
               onClose={closeCancellationDecision}
             />
           )}
+          {(view === 'SCHEDULER' || view === 'LIST') && (
+            <VisitContractQueuesPanel
+              role={role}
+              userEmail={currentUser?.email || null}
+              onReviewCancellation={handleProcessCancellation}
+              onSelectRequest={handleSelectPet}
+              refreshKey={visitContractRefreshKey}
+            />
+          )}
           {view === 'SCHEDULER' ? (
             <MasterScheduler 
               items={visibleRecords} 
@@ -6516,7 +6551,28 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
             handleProcessCancellation(item);
           }}
           userRole={role}
+          userEmail={currentUser?.email}
           staffList={staffList}
+          onVisitExecutionChanged={async (freshDetail) => {
+            setVisitContractRefreshKey((n) => n + 1);
+            if (freshDetail && getRequestId(freshDetail)) {
+              mergeRefreshedRequest(getRequestId(freshDetail), freshDetail);
+              setSelectedPet((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: freshDetail.status || prev.status,
+                      _originItem: { ...(prev._originItem || {}), ...freshDetail },
+                    }
+                  : prev
+              );
+            }
+            try {
+              await fetchAllData();
+            } catch {
+              // Non-fatal: individual visit change already confirmed
+            }
+          }}
           onPaymentSessionCreated={async (updatedOriginItem) => {
             if (updatedOriginItem) {
               try {

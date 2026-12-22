@@ -138,6 +138,20 @@ export const summarizeAuthoritativeVisitOutcomes = (
     return unverified;
   }
 
+  // AG-4B (Codex review): a partial jobs array must never be presented as the complete
+  // history. Without linked IDs, a declared server total is required; any conflicting
+  // declared total or duplicate/extra visit identities fail closed.
+  const rawDeclared = request.job_completion_summary?.total;
+  const declaredTotal =
+    typeof rawDeclared === 'number' && Number.isFinite(rawDeclared) ? rawDeclared : null;
+  if (jobsById.size !== jobs.length) return unverified;
+  if (linkedIds.length === 0) {
+    if (declaredTotal === null || declaredTotal !== jobs.length) return unverified;
+  } else {
+    if (jobsById.size !== linkedIds.length) return unverified;
+    if (declaredTotal !== null && declaredTotal !== linkedIds.length) return unverified;
+  }
+
   const targetJobs = linkedIds.length > 0 ? linkedIds.map((id) => jobsById.get(id)) : jobs;
   const total = targetJobs.length;
   let completed = 0;

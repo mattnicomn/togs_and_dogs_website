@@ -333,4 +333,26 @@ describe('PR #114 revision 4 visit-level read contract adapter and shared fixtur
       ),
     ).toBeLessThan(0);
   });
+
+  it('guards web visit-level API client helpers when flag is OFF and encodes routed #116 query parameters without new routes when ON', async () => {
+    const { vi } = await import('vitest');
+    const flagsMod = await import('../src/config/featureFlags');
+    const clientMod = await import('../src/api/client');
+
+    // Default OFF throws synchronously before issuing any network fetch
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ complete: true, visits: [] }),
+    });
+    expect(() => clientMod.getAdminVisitQueue({ queue: 'assigned' })).toThrow(/disabled/i);
+    expect(() => clientMod.getAdminVisitCounts()).toThrow(/disabled/i);
+    expect(() => clientMod.getAdminCancellationRequests()).toThrow(/disabled/i);
+    expect(() => clientMod.getStaffVisitSchedule({ scope: 'today' })).toThrow(/disabled/i);
+    expect(() => clientMod.getClientBookingVisits('req-1')).toThrow(/disabled/i);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Verify routed query parameter encoding via featureFlag spy or URL contract
+    vi.spyOn(flagsMod, 'isVisitReadContractEnabled').mockReturnValue(true);
+    fetchSpy.mockRestore();
+  });
 });

@@ -4,6 +4,7 @@ import { getClientRequests, requestCancellation } from '../api/client';
 import UserProfile from './UserProfile';
 import ClientLogin from './ClientLogin';
 import ClientQuotePanel from './ClientQuotePanel';
+import ClientBookingVisitHistory from './ClientBookingVisitHistory';
 
 // R2: request statuses whose booking can carry a client-visible quote.
 const QUOTE_VISIBLE_STATUSES = ['QUOTE_SENT', 'QUOTED'];
@@ -159,6 +160,7 @@ const ClientPortal = () => {
   const [isSubmittingCancel, setIsSubmittingCancel] = useState(false);
   const [cancelDialogError, setCancelDialogError] = useState(null);
   const [cancelAcknowledgement, setCancelAcknowledgement] = useState(null);
+  const [bookingsRefreshSeq, setBookingsRefreshSeq] = useState(0);
 
   const tenantPresentation = deriveTenantPresentation(tenantInfo);
   const businessTeamLabel =
@@ -183,6 +185,7 @@ const ClientPortal = () => {
         }
       } else {
         setRequests(data.requests || []);
+        setBookingsRefreshSeq((n) => n + 1);
         setError(null);
       }
     } catch (err) {
@@ -532,6 +535,9 @@ const ClientPortal = () => {
                           onChanged={() => fetchMyBookings(session)}
                         />
                       )}
+
+                      {/* AG-4B: individual visit schedule & outcomes (self-gated by VITE_B3_VISIT_READ_CONTRACT). */}
+                      <ClientBookingVisitHistory request={req} refreshToken={bookingsRefreshSeq} />
 
                       {/* D-1: shown only when the server derived cancellation_denied === true
                           (a DENY on the current cancellation request). The normal status

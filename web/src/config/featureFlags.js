@@ -24,3 +24,13 @@ export const isExistingPetSelectionEnabled = () =>
 // authorized (it is coupled to W1, which stays inactive).
 export const isAdminCreatedBookingEnabled = () =>
   import.meta.env.VITE_ADMIN_CREATED_BOOKINGS === 'true';
+
+// VITE_B3_VISIT_READ_CONTRACT — AG-4B release-compatibility gate for PR #114 (rev 4)
+// and PR #116 visit-level read views (`view=visits`, `view=visit_counts`,
+// `view=cancellation_requests`, and client `view=visits`).
+// Defaults strictly to OFF unless `VITE_B3_VISIT_READ_CONTRACT === 'true'`, preserving
+// currently deployed endpoints until backend compatibility is explicitly enabled.
+export const resolveVisitReadContractEnabled = (value) => value === 'true';
+
+export const isVisitReadContractEnabled = () =>
+  resolveVisitReadContractEnabled(import.meta.env.VITE_B3_VISIT_READ_CONTRACT);

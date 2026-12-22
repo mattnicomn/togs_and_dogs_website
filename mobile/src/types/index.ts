@@ -3,6 +3,7 @@ export interface PetRequest {
   client_id: string;
   client_name: string;
   pet_name: string;
+  pet_names?: string | string[] | null;
   service_type: string;
   selected_dates: string[];
   status: string;
@@ -20,7 +21,7 @@ export interface PetRequest {
   job_ids?: string[];
   completed_job_ids?: string[];
   payment_status?: string;
-  job_completion_summary?: { jobs?: JobOccurrence[] };
+  job_completion_summary?: { total?: number; completed?: number; jobs?: JobOccurrence[] };
   visit_windows?: string[];
   occurrence_hydration_failed?: boolean;
   // S1: canonical commercial quote fields carried on the raw admin REQUEST read.

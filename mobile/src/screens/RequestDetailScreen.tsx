@@ -124,6 +124,9 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   };
 
   const fetchOccurrence = async (actionJobId: string) => {
+    if (!request?.request_id || !request?.client_id) {
+      throw new Error('Authoritative booking lookup unavailable without client context.');
+    }
     const fresh = await getAdminRequest(request.request_id, request.client_id);
     const jobs = fresh.job_completion_summary?.jobs || [];
     const exact = jobs.find((job: any) => job.job_id === actionJobId);
@@ -254,7 +257,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     const expectsVisitDetails =
       linked === null ||
       linked.length > 1 ||
-      (linked.length === 1 && ['COMPLETED', 'CANCELLED', 'ARCHIVED'].includes(statusUpper)) ||
+      (linked.length === 1 && statusUpper === 'COMPLETED') ||
       (['COMPLETED', 'CANCELLED', 'ARCHIVED'].includes(statusUpper) &&
         ((request?.selected_dates?.length ?? 0) > 1 || Number(request?.completed_count || 0) > 0));
     if (!expectsVisitDetails) return;
@@ -714,7 +717,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const isMeetGreetPending = request.status === 'MEET_GREET_REQUIRED' || request.status === 'MG_SCHEDULED' || (isPending && requiresMeetGreetVerification);
   const isApproved = request.status === 'APPROVED';
   const childStatus = occurrence?.status || request.status;
-  const isAssigned = childStatus === 'ASSIGNED';
+  const isAssigned = childStatus === 'ASSIGNED' || childStatus === 'IN_PROGRESS';
   const actionResolution = resolveActionJobId(request, occurrence, jobId);
   const hasExactJob = Boolean(actionResolution.jobId);
   const canUseVisitDraft = (role === 'owner' || role === 'admin' || role === 'staff') && Boolean(draftOwnerScope);
@@ -723,8 +726,17 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const setVisitNotes = (value: string) => {
     if (selectedNoteKey) setVisitNoteDrafts(previous => ({ ...previous, [selectedNoteKey]: value }));
   };
-  const isStarted = Boolean(occurrence?.started_at);
-  const canComplete = isStarted || Boolean(occurrence?.legacy);
+  const isStarted = Boolean(occurrence?.started_at) || childStatus === 'IN_PROGRESS';
+  const contractActions =
+    occurrence?.contractActions && typeof occurrence.contractActions === 'object'
+      ? occurrence.contractActions
+      : null;
+  const isContractStartBlocked = Boolean(contractActions && !contractActions.canStart && !isStarted);
+  const canStartVisit = !isStarted && !occurrence?.legacy && !isContractStartBlocked;
+  const canComplete =
+    contractActions && !isStarted
+      ? Boolean(contractActions.canComplete)
+      : isStarted || Boolean(occurrence?.legacy);
   // Backend RBAC is authoritative: Approve/Decline/Assign are owner/admin-only
   // sensitive transitions. Use an explicit owner/admin allowlist rather than
   // `role !== 'staff'`: the runtime role domain also includes 'client', 'unknown',
@@ -1396,7 +1408,17 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               </TouchableOpacity>
             )}
 
-            {isAssigned && canExecuteVisits && hasExactJob && !isStarted && !occurrence?.legacy && (
+            {canExecuteVisits && isAssigned && hasExactJob && isContractStartBlocked && (
+              <View style={styles.footerNeutralContainer}>
+                <Text style={styles.footerNeutralText} testID="contract-start-blocked-notice">
+                  {contractActions?.startBlockedReason === 'VISIT_CANCELLATION_PENDING'
+                    ? 'Start is blocked while a booking cancellation request is awaiting review.'
+                    : 'This visit cannot be started right now.'}
+                </Text>
+              </View>
+            )}
+
+            {isAssigned && canExecuteVisits && hasExactJob && canStartVisit && (
               <TouchableOpacity style={styles.completeBtn} onPress={handleStart} disabled={isMutating || isRefreshing || !hasExactJob}>
                 <Text style={styles.completeBtnText}>Start Visit</Text>
               </TouchableOpacity>

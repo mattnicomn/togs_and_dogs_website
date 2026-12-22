@@ -2,6 +2,7 @@ import { CONFIG } from './config';
 import { getIdToken, isTokenExpired } from '../auth/storage';
 import { refreshSession } from '../auth/cognito';
 import { API_PATHS, buildPath } from '../contracts/generatedContracts';
+import { isVisitReadContractEnabled } from '../config/featureFlags';
 import type {
   AdminQuoteSendResponse,
   AdminQuoteUpdatePayload,
@@ -235,4 +236,90 @@ export const declineClientQuote = (
     body,
     true
   );
+};
+
+// AG-4B: PR #114 (rev 4) / PR #116 visit-level read endpoints.
+// Guarded by `isVisitReadContractEnabled()` so production builds never issue requests
+// to undeployed views while the release-compatibility flag is OFF.
+const assertVisitReadContractEnabled = () => {
+  if (!isVisitReadContractEnabled()) {
+    throw new Error('Visit-level read contract is disabled until backend deployment is enabled.');
+  }
+};
+
+const encodeVisitParams = (entries: Record<string, string | number | null | undefined>): string => {
+  const parts: string[] = [];
+  for (const [key, val] of Object.entries(entries)) {
+    if (val !== undefined && val !== null && String(val) !== '') {
+      parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(val))}`);
+    }
+  }
+  return parts.join('&');
+};
+
+export const getAdminVisitQueue = (params: {
+  queue: string;
+  from?: string | null;
+  to?: string | null;
+  limit?: number;
+  cursor?: string | null;
+}) => {
+  assertVisitReadContractEnabled();
+  const qs = encodeVisitParams({
+    view: 'visits',
+    queue: params.queue,
+    from: params.from,
+    to: params.to,
+    limit: params.limit,
+    cursor: params.cursor,
+  });
+  return request(`${API_PATHS.admin.getRequests}?${qs}`, 'GET', null, true);
+};
+
+export const getAdminVisitCounts = (params: { from?: string | null; to?: string | null } = {}) => {
+  assertVisitReadContractEnabled();
+  const qs = encodeVisitParams({
+    view: 'visit_counts',
+    from: params.from,
+    to: params.to,
+  });
+  return request(`${API_PATHS.admin.getRequests}?${qs}`, 'GET', null, true);
+};
+
+export const getAdminCancellationRequests = (params: { limit?: number; cursor?: string | null } = {}) => {
+  assertVisitReadContractEnabled();
+  const qs = encodeVisitParams({
+    view: 'cancellation_requests',
+    limit: params.limit,
+    cursor: params.cursor,
+  });
+  return request(`${API_PATHS.admin.getRequests}?${qs}`, 'GET', null, true);
+};
+
+export const getStaffVisitSchedule = (params: {
+  scope: 'today' | 'overdue' | 'upcoming' | 'history';
+  from?: string | null;
+  to?: string | null;
+  limit?: number;
+  cursor?: string | null;
+}) => {
+  assertVisitReadContractEnabled();
+  const qs = encodeVisitParams({
+    view: 'visits',
+    scope: params.scope,
+    from: params.from,
+    to: params.to,
+    limit: params.limit,
+    cursor: params.cursor,
+  });
+  return request(`${API_PATHS.admin.getRequests}?${qs}`, 'GET', null, true);
+};
+
+export const getClientBookingVisits = (requestId: string) => {
+  assertVisitReadContractEnabled();
+  const qs = encodeVisitParams({
+    view: 'visits',
+    request_id: requestId,
+  });
+  return request(`${API_PATHS.client.getRequests}?${qs}`, 'GET', null, true);
 };

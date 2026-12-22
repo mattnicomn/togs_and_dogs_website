@@ -28,7 +28,27 @@ const fetchVisits = (reqId, clientId) =>
     .then((detail) => ({ ok: true, jobs: detail?.job_completion_summary?.jobs || [] }))
     .catch((err) => ({ ok: false, status: err?.status }));
 
-const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
+const normalizeIdentity = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
+
+const canViewerReadNote = (userRole, userEmail, request, jobItem) => {
+  if (userRole === 'owner' || userRole === 'admin') return true;
+  if (userRole !== 'staff') return false;
+  if (userEmail === null) return false;
+  const viewer = normalizeIdentity(userEmail);
+  const jobWorker = normalizeIdentity(jobItem?.worker_id || jobItem?.assigned_sitter_id);
+  const parentWorker = normalizeIdentity(request?.worker_id || request?.assigned_sitter_id);
+  const assignedWorker = jobWorker || parentWorker;
+  const completedBy = normalizeIdentity(jobItem?.completed_by || request?.completed_by);
+  if (viewer) {
+    if (assignedWorker) return assignedWorker === viewer;
+    if (completedBy) return completedBy === viewer;
+    return false;
+  }
+  if (jobWorker && parentWorker && jobWorker !== parentWorker) return false;
+  return userEmail === undefined;
+};
+
+const VisitExecutionPanel = ({ request, userRole, userEmail, selectedJobId = null, onChanged }) => {
   const { reqId, clientId } = resolveIds(request);
   const [jobs, setJobs] = useState([]);
   const [loadState, setLoadState] = useState('loading');
@@ -58,6 +78,10 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
 
   const act = async (job, kind) => {
     if (lockRef.current) return;
+    if (typeof job?.job_id !== 'string' || !job.job_id.trim()) {
+      setMessage({ type: 'error', text: 'Exact visit identity is unavailable. Refresh before updating this visit.' });
+      return;
+    }
     lockRef.current = true;
     setBusyJob(job.job_id);
     setMessage(null);
@@ -108,22 +132,40 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
       {loadState === 'ready' && jobs.length > 0 && (
         <ul className="visit-list" style={{ listStyle: 'none', padding: 0, margin: '12px 0 0', display: 'flex', flexDirection: 'column', gap: '12px' }}>
           {jobs.map((job, idx) => {
-            const done = job.status === 'COMPLETED';
-            const started = Boolean(job.started_at) || job.status === 'IN_PROGRESS';
+            const statusUpper = String(job.status || '').toUpperCase();
+            const done = statusUpper === 'COMPLETED';
+            const cancelled = statusUpper === 'CANCELLED';
+            const terminal = done || cancelled;
+            const started = Boolean(job.started_at) || statusUpper === 'IN_PROGRESS';
+            const hasExactId = typeof job.job_id === 'string' && job.job_id.trim().length > 0;
+            const isSelected = Boolean(selectedJobId && hasExactId && selectedJobId === job.job_id);
             const busy = busyJob === job.job_id;
             const label = `Visit ${job.occurrence_index || idx + 1} – ${formatDay(job.occurrence_date)}`;
             return (
-              <li key={job.job_id || idx} className="content-box visit-row" data-testid={`visit-row-${job.job_id}`}
-                style={{ padding: '12px 16px' }}>
+              <li
+                key={job.job_id || idx}
+                className="content-box visit-row"
+                data-testid={`visit-row-${job.job_id || idx}`}
+                data-selected-visit={isSelected ? 'true' : undefined}
+                style={{
+                  padding: '12px 16px',
+                  ...(isSelected ? { borderLeft: '4px solid var(--primary, #2563eb)' } : {}),
+                }}
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                   <div>
                     <strong>{label}</strong>
+                    {isSelected && (
+                      <span className="status-chip" style={{ marginLeft: '8px', fontSize: '0.7rem', padding: '2px 8px', minWidth: 'auto' }}>
+                        Selected Visit
+                      </span>
+                    )}
                     <div className="micro-text">
-                      {done ? 'Completed' : started ? 'In progress' : 'Not started'}
+                      {done ? 'Completed' : cancelled ? 'Cancelled' : started ? 'In progress' : 'Not started'}
                       {job.worker_name ? ` · ${job.worker_name}` : ''}
                     </div>
                   </div>
-                  {!done && (
+                  {!terminal && hasExactId && (
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                       {!started && (
                         <button type="button" className="button-secondary btn-visit-start" disabled={Boolean(busyJob)}
@@ -137,8 +179,13 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
                       </button>
                     </div>
                   )}
+                  {!terminal && !hasExactId && (
+                    <span className="micro-text" style={{ color: 'var(--danger, #dc2626)' }}>
+                      Refresh required: exact visit identity unavailable.
+                    </span>
+                  )}
                 </div>
-                {!done && (
+                {!terminal && hasExactId && (
                   <div style={{ marginTop: '8px' }}>
                     <label className="micro-text" htmlFor={`visit-notes-${job.job_id}`}>Visit notes (optional)</label>
                     <textarea id={`visit-notes-${job.job_id}`} rows="2" maxLength={500}
@@ -147,7 +194,9 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
                       style={{ width: '100%', marginTop: '4px' }} />
                   </div>
                 )}
-                {done && job.visit_notes && <p className="micro-text" style={{ marginTop: '6px' }}>Notes: {job.visit_notes}</p>}
+                {done && job.visit_notes && canViewerReadNote(userRole, userEmail, request, job) && (
+                  <p className="micro-text" style={{ marginTop: '6px' }}>Notes: {job.visit_notes}</p>
+                )}
               </li>
             );
           })}

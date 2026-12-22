@@ -8,6 +8,7 @@ const resolveGetAdminRequest = () =>
     : null;
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels';
 import { formatBookingWindow, resolvePaymentBadge } from '../utils/bookingDisplay';
+import { summarizeLinkedVisitHistory } from '../utils/visitHistorySummary';
 import AdminQuoteEditor from './AdminQuoteEditor';
 import VisitExecutionPanel from './VisitExecutionPanel';
 import { EXECUTABLE_REQUEST_STATUSES } from '../utils/visitExecution';
@@ -41,7 +42,7 @@ const canViewerReadCompletionNote = (userRole, userEmail, originItem, jobItem) =
   return userEmail === undefined;
 };
 
-const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation, userRole, userEmail, staffList = [], onAssign, onAddPet, onPaymentSessionCreated, onQuoteUpdated }) => {
+const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation, userRole, userEmail, staffList = [], onAssign, onAddPet, onPaymentSessionCreated, onQuoteUpdated, onVisitExecutionChanged }) => {
   const [activeTab, setActiveTab] = useState('overview');
   const [isEditing, setIsEditing] = useState(false);
   const [selectedStatus, setSelectedStatus] = useState((pet._originItem?.status || '').toUpperCase());
@@ -480,6 +481,8 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
               <VisitExecutionPanel
                 request={pet._originItem}
                 userRole={userRole}
+                userEmail={userEmail}
+                selectedJobId={pet._originItem._selectedJobId || null}
                 onChanged={() => {
                   const fetchDetail = resolveGetAdminRequest();
                   if (canReadCompletionNotes && originReqId && originClientId && fetchDetail) {
@@ -491,8 +494,13 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
                             summary: detail.job_completion_summary,
                           });
                         }
+                        onVisitExecutionChanged?.(detail || null);
                       })
-                      .catch(() => {});
+                      .catch(() => {
+                        onVisitExecutionChanged?.(null);
+                      });
+                  } else {
+                    onVisitExecutionChanged?.(null);
                   }
                 }}
               />
@@ -502,22 +510,29 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
             {canReadCompletionNotes && effectiveCompletionSummary && Array.isArray(effectiveCompletionSummary.jobs) && (
               <section className="card-section" style={{ marginTop: '24px' }}>
                 {(() => {
-                  const jobsList = effectiveCompletionSummary.jobs;
-                  const totalCount = jobsList.length;
-                  const completedCount = jobsList.filter((j) => j?.status === 'COMPLETED').length;
-                  const cancelledCount = jobsList.filter((j) => j?.status === 'CANCELLED').length;
-                  const isMixedCancelled =
-                    totalCount > 0 &&
-                    completedCount > 0 &&
-                    cancelledCount > 0 &&
-                    completedCount + cancelledCount === totalCount;
-                  const mixedLabel =
-                    cancelledCount === 1
-                      ? 'Partially Completed — Remaining Visit Cancelled'
-                      : 'Partially Completed — Remaining Visits Cancelled';
+                  // AG-4B (Codex review): totals come only from a verified complete
+                  // linked-visit set; a partial jobs array is never presented as history.
+                  const history = summarizeLinkedVisitHistory(pet._originItem || null, effectiveCompletionSummary);
+                  const completedCount = history.completed;
+                  const totalCount = history.total;
+                  const isMixedCancelled = history.isVerified && history.isMixedOutcome;
+                  const mixedLabel = history.label;
                   return (
                     <>
-                      <h3>Visit Schedule ({completedCount}/{totalCount} completed)</h3>
+                      {history.isVerified ? (
+                        <h3>Visit Schedule ({completedCount}/{totalCount} completed)</h3>
+                      ) : (
+                        <>
+                          <h3>Visit Schedule ({history.shown} visit{history.shown === 1 ? '' : 's'} shown)</h3>
+                          <p
+                            role="status"
+                            data-testid="carecard-visit-history-unverified"
+                            style={{ margin: '6px 0 0 0', fontSize: '0.82rem', color: 'var(--warning, #b45309)' }}
+                          >
+                            The complete visit set could not be verified. Outcomes below are shown individually; refresh to load the full history.
+                          </p>
+                        </>
+                      )}
                       {isMixedCancelled && (
                         <div
                           role="status"
@@ -533,7 +548,7 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
                         >
                           <strong>{mixedLabel}</strong>
                           <span style={{ display: 'block', marginTop: '2px', fontSize: '0.8rem', color: 'var(--text-muted, #6c757d)' }}>
-                            {completedCount} of {totalCount} visits completed · {cancelledCount} cancelled
+                            {history.detail}
                           </span>
                         </div>
                       )}
