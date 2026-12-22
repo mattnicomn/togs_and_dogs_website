@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getAdminRequest, startJob, completeJob } from '../api/client';
+import { visitActionState, visitProgress } from '../utils/visitExecution';
 
 /**
  * R2: Start / Complete for each exact visit of a scheduled booking (web).
@@ -63,8 +64,11 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
     setMessage(null);
     try {
       if (kind === 'start') {
-        await startJob(job.job_id, job.request_id || reqId);
-        setMessage({ type: 'success', text: 'Visit started.' });
+        const result = await startJob(job.job_id, job.request_id || reqId);
+        // B2: the server records a late start and explains it.
+        setMessage(result?.warning
+          ? { type: 'warning', text: `Visit started. ${result.warning}` }
+          : { type: 'success', text: 'Visit started.' });
       } else {
         await completeJob(job.job_id, job.request_id || reqId, notes[job.job_id] || '');
         setNotes((prev) => ({ ...prev, [job.job_id]: '' }));
@@ -110,6 +114,8 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
           {jobs.map((job, idx) => {
             const done = job.status === 'COMPLETED';
             const started = Boolean(job.started_at) || job.status === 'IN_PROGRESS';
+            // B2: Start only when the server schedule allows it; Complete only after Start.
+            const state = visitActionState(job);
             const busy = busyJob === job.job_id;
             const label = `Visit ${job.occurrence_index || idx + 1} – ${formatDay(job.occurrence_date)}`;
             return (
@@ -119,26 +125,34 @@ const VisitExecutionPanel = ({ request, userRole, onChanged }) => {
                   <div>
                     <strong>{label}</strong>
                     <div className="micro-text">
-                      {done ? 'Completed' : started ? 'In progress' : 'Not started'}
+                      {done ? 'Completed' : started ? 'In Progress' : 'Not started'}
+                      {visitProgress(job).lateStart && (
+                        <span className="visit-late-start" data-testid={`visit-late-${job.job_id}`}> · Late start</span>
+                      )}
                       {job.worker_name ? ` · ${job.worker_name}` : ''}
                     </div>
+                    {!done && state.message && (
+                      <div className="micro-text visit-execution-note" data-testid={`visit-note-${job.job_id}`}>{state.message}</div>
+                    )}
                   </div>
-                  {!done && (
+                  {!done && (state.canStart || state.canComplete) && (
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      {!started && (
+                      {state.canStart && (
                         <button type="button" className="button-secondary btn-visit-start" disabled={Boolean(busyJob)}
                           onClick={() => act(job, 'start')} aria-label={`Start ${label}`}>
                           {busy ? 'Starting…' : 'Start Visit'}
                         </button>
                       )}
-                      <button type="button" className="button-primary btn-visit-complete" disabled={Boolean(busyJob)}
-                        onClick={() => act(job, 'complete')} aria-label={`Complete ${label}`}>
-                        {busy ? 'Saving…' : 'Complete Visit'}
-                      </button>
+                      {state.canComplete && (
+                        <button type="button" className="button-primary btn-visit-complete" disabled={Boolean(busyJob)}
+                          onClick={() => act(job, 'complete')} aria-label={`Complete ${label}`}>
+                          {busy ? 'Saving…' : 'Complete Visit'}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
-                {!done && (
+                {!done && state.canComplete && (
                   <div style={{ marginTop: '8px' }}>
                     <label className="micro-text" htmlFor={`visit-notes-${job.job_id}`}>Visit notes (optional)</label>
                     <textarea id={`visit-notes-${job.job_id}`} rows="2" maxLength={500}

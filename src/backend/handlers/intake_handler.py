@@ -635,6 +635,15 @@ def handler(event, context):
             # Phase 3A: Trigger Notification (Dry Run / Configurable)
             if workflow_type == WorkflowType.CUSTOMER_INTAKE:
                 notify_event('REQUEST_RECEIVED', item)
+            elif workflow_type == WorkflowType.VISIT_BOOKING and is_portal_path and role == 'client':
+                # I-1: one admin-only notice for a booking submitted by a signed-in client
+                # (deduplicated per request by a B1A send claim). Staff/admin portal
+                # submissions and the admin on-behalf path are unchanged. A notification
+                # failure never fails the saved booking.
+                try:
+                    notify_event('BOOKING_REQUESTED', item)
+                except Exception as notify_err:
+                    print(f"WARNING: [I-1] Booking request admin notification failed: {type(notify_err).__name__}")
             
             return success({
                 "message": "Request submitted successfully",
