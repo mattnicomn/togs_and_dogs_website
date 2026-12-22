@@ -1144,4 +1144,4 @@ class NotificationTemplates:
         </body>
         </html>
         """
-        return subject, body_text, body_html
+        return subject, body_text, body_html
