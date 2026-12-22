@@ -127,6 +127,15 @@ def resolve_notification_recipients(event_type, record, previous_record=None, co
         else:
             logger.warning(f"NOTIFICATION_RESOLVE_FAIL: No client email found in context for {event_type}")
 
+    elif event_type == 'QUOTE_SENT':
+        # N-C: the booking's own customer only; never staff or admin.
+        if config and config.NOTIFY_CLIENT_ON_QUOTE_SENT:
+            client_email = get_client_email(record)
+            if client_email:
+                recipients.append(client_email)
+        else:
+            logger.info(f"NOTIFICATION_SKIP_PREF: Client notification disabled for {event_type}")
+
 
     # 4. Filter out empty/None values, de-duplicate (case-insensitive), and CHECK SUPPRESSION
     from .suppression import is_suppressed

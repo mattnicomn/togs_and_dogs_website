@@ -3401,8 +3401,29 @@ def handler(event, context):
                 print(f"DATABASE ERROR: Failed to send quote for request {request_id}: {db_err}")
                 return error(500, "Database update failed", event)
 
+            # N-C: only after the send is persisted, one QUOTE_SENT email to this booking's
+            # customer per quote revision (per-recipient claim: tenant, booking, revision,
+            # recipient). A repeat send of the same revision is not re-emailed; a failed attempt
+            # stays retryable by sending again; a notification failure never undoes the quote.
+            quote_notice = "NOT_SENT"
+            try:
+                notice_record = dict(request_item)
+                notice_record.update(send_fields)
+                notice_record['status'] = 'QUOTE_SENT'
+                notice_record['request_id'] = request_id
+                notice_res = notify_event('QUOTE_SENT', notice_record)
+                notice_msg = str((notice_res or {}).get('message') or '') if isinstance(notice_res, dict) else ''
+                if isinstance(notice_res, dict) and notice_res.get('success') is True:
+                    if notice_msg == "Email sent.":
+                        quote_notice = "SENT"
+                    elif notice_msg.startswith("Skipped"):
+                        quote_notice = "ALREADY_SENT"
+            except Exception as notice_err:
+                print(f"WARNING: [QuoteSend] notification failed for REQ#{request_id}: {type(notice_err).__name__}")
+
             return success({
                 "message": "Quote sent",
+                "notification_status": quote_notice,
                 "request_id": request_id,
                 "quote_status": send_fields['quote_status'],
                 "quote_revision": send_fields['quote_revision'],
