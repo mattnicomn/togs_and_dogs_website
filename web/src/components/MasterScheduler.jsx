@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels.js';
 import { formatBookingWindow } from '../utils/bookingDisplay.js';
+import { bookingHasVisitInProgress } from '../utils/schedulerVisitState.js';
 import { REQUEST_STATUSES, SERVICE_TYPES } from '../generated/contracts.js';
 import '../Admin.css';
 
@@ -65,7 +66,9 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
       (filters.staff === '__HAS_PREFERENCE__' ? !!i.preferred_sitter : i.worker_id === filters.staff);
     const statusMatch = filters.status === 'ALL' 
       ? !terminalStatuses.includes(status) // Exclude terminal from 'ALL Active'
-      : status === filters.status;         // Exact match for specific status selection
+      : filters.status === 'IN_PROGRESS'
+        ? bookingHasVisitInProgress(i)     // Execution state (ASSIGNED + recorded start, unfinished), never a stored status
+        : status === filters.status;       // Exact match for specific status selection
     const serviceMatch = filters.service === 'ALL' || i.service_type === filters.service;
     
     // Search Filter
