@@ -23,22 +23,33 @@ resource "aws_iam_policy" "dynamodb_access" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Action = [
-        "dynamodb:GetItem",
-        "dynamodb:PutItem",
-        "dynamodb:UpdateItem",
-        "dynamodb:DeleteItem",
-        "dynamodb:TransactWriteItems",
-        "dynamodb:Query",
-        "dynamodb:Scan"
-      ]
-      Effect = "Allow"
-      Resource = [
-        var.data_table_arn,
-        "${var.data_table_arn}/index/*"
-      ]
-    }]
+    Statement = [
+      {
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:TransactWriteItems",
+          "dynamodb:Query",
+          "dynamodb:Scan"
+        ]
+        Effect = "Allow"
+        Resource = [
+          var.data_table_arn,
+          "${var.data_table_arn}/index/*"
+        ]
+      },
+      {
+        # B2 (PR #106): visit Start is one TransactWriteItems call with a ConditionCheck on the
+        # parent booking, which is authorized as dynamodb:ConditionCheckItem. ConditionCheckItem
+        # has no standalone API (it exists only inside TransactWriteItems). Data table only; no
+        # index access. See docs/planning/b2-condition-check-item-iam.md.
+        Action   = ["dynamodb:ConditionCheckItem"]
+        Effect   = "Allow"
+        Resource = [var.data_table_arn]
+      }
+    ]
   })
 }
 
