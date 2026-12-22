@@ -268,6 +268,7 @@ Togs & Dogs is Ryan's individual pet-care business/tenant. It is NOT the USMissi
 | `current-state.md` | What's deployed/blocked now |
 | `guardrails.md` | **Canonical PetCare Hero governance policy** (single source of truth for all agents/devices) |
 | `agent-operating-model.md` | How agents collaborate (roles + cross-device authorization) |
+| `merge-authorization-manifest.md` | Manifest-based delegated merge authorization: Kiro-prepared immutable manifest (identifier + SHA-256), owner approval by message, batch execution, invalidation, records |
 | `enforcement-roadmap.md` | Which controls must be enforced via GitHub rulesets, CI/CD, and AWS IAM (references ADR 0004 in the separate foundation repo); tracks outstanding owner-gated security follow-ups |
 | `decision-log.md` | Key decisions |
 | `release-timeline.md` | Major milestones |
