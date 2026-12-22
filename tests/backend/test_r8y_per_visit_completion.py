@@ -19,7 +19,8 @@ MOCK_JOBS = {
         "status": "ASSIGNED",
         "worker_id": "staff@example.com",
         "client_id": "client-123",
-        "occurrence_date": "2026-06-10"
+        "occurrence_date": "2026-06-10",
+        "started_at": "2026-06-10T15:00:00+00:00",  # B2: completion requires a recorded start
     },
     "JOB#job-2": {
         "PK": "JOB#job-2",
