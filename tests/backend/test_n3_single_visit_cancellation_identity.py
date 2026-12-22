@@ -125,6 +125,17 @@ def test_unexpected_write_error_is_a_failure_not_a_cancellation():
     assert outcome == vc.OUTCOME_FAILED and record is None
 
 
+def test_direct_call_on_a_legacy_cancelled_visit_returns_no_identity():
+    table = MagicMock()
+    outcome, record, op_id = vc.cancel_single_visit(table, {'status': 'CANCELLED', 'company_id': TENANT},
+                                                    'JOB#a', 'REQ#r', 'x', 'now', None)
+    assert (outcome, op_id) == (vc.OUTCOME_REPEAT_LEGACY, None)
+    table.update_item.assert_not_called()
+    outcome, _, op_id = vc.cancel_single_visit(table, {'status': 'CANCELLED', 'company_id': TENANT,
+                                                       'visit_cancellation_id': 'op-9'}, 'JOB#a', 'REQ#r', 'x', 'now', None)
+    assert (outcome, op_id) == (vc.OUTCOME_REPEAT, 'op-9')
+
+
 def test_notice_record_requires_an_identity():
     assert vc.notice_record({'status': 'CANCELLED'}, 'JOB#a', None) is None
     assert vc.notice_record({'status': 'CANCELLED'}, 'REQ#x', 'op') is None
