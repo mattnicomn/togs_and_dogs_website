@@ -6,7 +6,7 @@
  * never receive them. The backend is the authority (source contract, deployed Lambda
  * UNVERIFIED): staff must be the assigned worker (403 otherwise); owner/admin may act
  * without being the assigned worker. Exact job_id/occurrence selection, Start before
- * Complete (except the existing legacy path), confirmations, notes, reconciliation and
+ * Complete (B2: legacy single-visit bookings included), confirmations, notes, reconciliation and
  * duplicate-action locks are unchanged and are exercised here for owner/admin.
  */
 import React from 'react';
@@ -113,8 +113,12 @@ describe.each(['owner', 'admin'])('S1-VISIT-RBAC-A1: %s visit execution', role =
     expect(mockCompleteJob).not.toHaveBeenCalled();
   });
 
-  it('keeps the existing legacy path: singular legacy identity can Complete without a Start', async () => {
-    const view = await renderDetail({ request: request({ job_id: 'legacy', job_ids: undefined }), occurrence: occurrence({ job_id: 'legacy', legacy: true }) });
+  it('B2: singular legacy identity needs a Start before Complete, then completes that job', async () => {
+    const unstarted = await renderDetail({ request: request({ job_id: 'legacy', job_ids: undefined }), occurrence: occurrence({ job_id: 'legacy', legacy: true }) });
+    expect(unstarted.queryByText('Complete Visit')).toBeNull();
+    expect(unstarted.getByText('Start Visit')).toBeTruthy();
+    await unstarted.unmount();
+    const view = await renderDetail({ request: request({ job_id: 'legacy', job_ids: undefined }), occurrence: occurrence({ job_id: 'legacy', legacy: true, started_at: '2026-09-02T12:00:00Z' }) });
     expect(view.queryByText('Start Visit')).toBeNull();
     await fireEvent.press(view.getByText('Complete Visit'));
     await fireEvent.press(view.getByText('Confirm Mark Visit Completed?'));

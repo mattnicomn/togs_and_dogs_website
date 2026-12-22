@@ -1,3 +1,5 @@
+import type { VisitExecutionInfo } from '../utils/visitExecution';
+
 export interface PetRequest {
   request_id: string;
   client_id: string;
@@ -119,6 +121,10 @@ export interface JobOccurrence {
   completed_at?: string;
   completed_by?: string;
   visit_notes?: string;
+  /** B2: 'ON_TIME' | 'LATE', recorded by the server at Start. */
+  start_timing?: string | null;
+  /** B2: server-computed schedule for this exact visit (display only; actions re-checked). */
+  execution?: VisitExecutionInfo | null;
 }
 
 /**

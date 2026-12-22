@@ -29,6 +29,11 @@ class DynamoDBMock:
             return self.job_items.get(job_id)
         return None
 
+    def table_get_item(self, Key, ConsistentRead=False):
+        # B2: the cancellation in-progress guard reads linked visits through the table.
+        item = self.get_item(Key['PK'], Key['SK'])
+        return {'Item': item} if item else {}
+
 # --- Scenarios ---
 
 @patch('handlers.cancellation_handler.table')
@@ -62,6 +67,7 @@ def test_18p_parent_only(mock_get_item, mock_log, mock_cascade, mock_role, mock_
     }
     db_mock = DynamoDBMock(request_item, job_items)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
     mock_delete_detailed.return_value = (True, False, None) # success, already_gone, err_msg
 
     body = {
@@ -112,6 +118,7 @@ def test_18p_child_only(mock_get_item, mock_log, mock_cascade, mock_role, mock_n
     }
     db_mock = DynamoDBMock(request_item, job_items)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
     mock_delete_detailed.return_value = (True, False, None)
 
     body = {
@@ -160,6 +167,7 @@ def test_18p_duplicate_event_ids(mock_get_item, mock_log, mock_cascade, mock_rol
     }
     db_mock = DynamoDBMock(request_item, job_items)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
     mock_delete_detailed.return_value = (True, False, None)
 
     body = {
@@ -215,6 +223,7 @@ def test_18p_different_event_ids(mock_get_item, mock_log, mock_cascade, mock_rol
     }
     db_mock = DynamoDBMock(request_item, job_items)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
     mock_delete_detailed.return_value = (True, False, None)
 
     body = {
@@ -261,6 +270,7 @@ def test_18p_already_deleted(mock_get_item, mock_log, mock_cascade, mock_role, m
     }
     db_mock = DynamoDBMock(request_item)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
     
     # GCal API returns already_gone=True
     mock_delete_detailed.return_value = (True, True, None)
@@ -304,6 +314,7 @@ def test_18p_generic_api_error(mock_get_item, mock_log, mock_cascade, mock_role,
     }
     db_mock = DynamoDBMock(request_item)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
     
     # GCal API returns success=False
     mock_delete_detailed.return_value = (False, False, "API connection timeout")
@@ -358,6 +369,7 @@ def test_18p_no_event_ids(mock_get_item, mock_log, mock_cascade, mock_role, mock
     }
     db_mock = DynamoDBMock(request_item, job_items)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
 
     body = {
         "request_id": "req-none",
@@ -399,6 +411,7 @@ def test_18p_cancellation_transitions_and_cascade(mock_get_item, mock_log, mock_
     }
     db_mock = DynamoDBMock(request_item, job_items)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
 
     body = {
         "request_id": "req-cascade",
@@ -452,6 +465,7 @@ def test_18p_notification_behavior(mock_get_item, mock_log, mock_cascade, mock_r
     }
     db_mock = DynamoDBMock(request_item)
     mock_get_item.side_effect = db_mock.get_item
+    mock_table.get_item.side_effect = db_mock.table_get_item
 
     body = {
         "request_id": "req-notify",
@@ -462,5 +476,8 @@ def test_18p_notification_behavior(mock_get_item, mock_log, mock_cascade, mock_r
     res = handle_admin_decision(body, {"requestContext": {"authorizer": {"claims": {"custom:company_id": "tog_and_dogs"}}}})
     assert res["statusCode"] == 200
     
-    # Assert new modular notification was fired
-    mock_notify.assert_called_once_with('VISIT_CANCELLED', request_item)
+    # Assert new modular notification was fired. N2: a booking without linked visits and no
+    # completion is itself the cancelled schedule, so the notice names its date.
+    mock_notify.assert_called_once_with('VISIT_CANCELLED', dict(
+        request_item, cancellation_summary={'scope': 'FULL', 'source': 'REQUEST',
+                                            'cancelled_dates': ['2026-07-20'], 'completed_count': 0}))

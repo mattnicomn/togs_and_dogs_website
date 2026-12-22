@@ -37,6 +37,17 @@ def _cancellation_conflict(event, current_status):
     }, event)
 
 
+def _transition_conflict(event, code, current_status):
+    """B2 cascade safeguards: a refused direct cancellation / Back to Approved (nothing written)."""
+    from common.booking_transition import MESSAGES
+    from common.response import format_response
+    return format_response(409, {
+        "error": MESSAGES.get(code, "This booking could not be changed. Reload and try again."),
+        "code": code,
+        "current_status": current_status,
+    }, event)
+
+
 def _is_conditional_failure(exc):
     return (isinstance(exc, ClientError)
             and exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException')
@@ -68,7 +79,10 @@ def handle_notifications(workflow_type, current_status, new_status, request_item
             notify_event('STAFF_ASSIGNED', request_item)
             notify_event('VISIT_SCHEDULED', request_item)
         elif new_status == 'CANCELLED':
-            notify_event('VISIT_CANCELLED', request_item)
+            # N2: outside the booking transition the cancelled visits are not established,
+            # so the notice uses neutral wording without dates.
+            from common.notifications import cancellation_summary as csum
+            notify_event('VISIT_CANCELLED', dict(request_item, cancellation_summary=csum.unknown('REVIEW')))
 
     return result
 
@@ -333,19 +347,73 @@ def handler(event, context):
                 update_expr += ", visit_notes = :vn"
                 expr_attr_vals[":vn"] = visit_notes
 
+        # B2 cascade safeguards: a direct cancellation or Back to Approved changes the booking
+        # and its eligible visits in ONE transaction, refused before any write when a visit is
+        # in progress or unverifiable, or the booking or a visit changed (common.booking_transition).
+        from common import booking_transition as bt
+        transition = bt.transition_kind(current_status, new_status)
+        direct_cancellation_id = None
+        def _repeat_cancel_response():
+            # A repeat never writes, audits or cancels again. It re-checks the idempotent calendar
+            # cleanup and the claim-keyed notice, so an interrupted follow-up completes without
+            # another business cancellation.
+            repeat_warnings = bt.recover_direct_cancellation(
+                table, request_item, request_id, client_id,
+                notify_event if workflow_type == WorkflowType.VISIT_BOOKING else None)
+            if repeat_warnings is None:
+                return _transition_conflict(event, bt.CODE_STATE_CHANGED, current_status)
+            return success({"message": "This booking is already cancelled. Follow-ups were re-checked.",
+                            "idempotent_replay": True, "new_status": "CANCELLED",
+                            "warnings": repeat_warnings}, event)
+
+        if str(current_status).upper() == 'CANCELLED' and str(new_status).upper() == 'CANCELLED':
+            return _repeat_cancel_response()
+        if str(current_status).upper() == 'APPROVED' and str(new_status).upper() == 'APPROVED':
+            # A repeated Approve / Back to Approved writes nothing: no default visit cascade (which
+            # would reset in-progress visits and resurrect cancelled ones), no second customer
+            # approval email and no second job-creation call.
+            return _transition_conflict(event, bt.CODE_ALREADY_APPROVED, current_status)
+        if transition:
+            try:
+                tx_items, tx_plan, direct_cancellation_id = bt.prepare(
+                    table, request_item, request_id, client_id, transition, new_status,
+                    updated_by, now, audit_note)
+            except bt.TransitionRefused as refused:
+                if refused.code == bt.CODE_ALREADY_CANCELLED:
+                    return _repeat_cancel_response()    # a stale read hid an already-applied cancel
+                if refused.code == bt.CODE_CANCELLATION_PENDING:
+                    # BE-CANCEL-1C: a cancellation request that landed first keeps its own contract.
+                    return _cancellation_conflict(event, CANCELLATION_REQUESTED_STATUS)
+                print(f"REJECTED: [Req:{request_id}] {transition} refused: {refused.code}")
+                return _transition_conflict(event, refused.code, current_status)
+            refused_code = bt.commit_transition(table, tx_items)
+            if refused_code:
+                # BE-CANCEL-1C: a cancellation request that landed first keeps its own contract.
+                try:
+                    latest = table.get_item(Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"},
+                                            ConsistentRead=True).get('Item') or {}
+                except Exception:
+                    latest = {}
+                if str(latest.get('status') or '').upper() == CANCELLATION_REQUESTED_STATUS:
+                    return _cancellation_conflict(event, CANCELLATION_REQUESTED_STATUS)
+                return _transition_conflict(event, refused_code, current_status)
+            # From here the booking is the committed snapshot (a reset has no staff identity left).
+            request_item = bt.committed_parent(tx_plan)
+
         # BE-CANCEL-1C: the write is conditioned on the booking not having become
         # CANCELLATION_REQUESTED after it was read, so review cannot race the
         # cancellation workflow.
         expr_attr_vals[":cancel_requested"] = CANCELLATION_REQUESTED_STATUS
         try:
             try:
-                table.update_item(
-                    Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"},
-                    UpdateExpression=update_expr,
-                    ConditionExpression="attribute_not_exists(#stat) OR #stat <> :cancel_requested",
-                    ExpressionAttributeNames=expr_attr_names,
-                    ExpressionAttributeValues=expr_attr_vals
-                )
+                if not transition:   # a booking transition above already committed the write
+                    table.update_item(
+                        Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"},
+                        UpdateExpression=update_expr,
+                        ConditionExpression="attribute_not_exists(#stat) OR #stat <> :cancel_requested",
+                        ExpressionAttributeNames=expr_attr_names,
+                        ExpressionAttributeValues=expr_attr_vals
+                    )
             except Exception as cond_err:
                 if _is_conditional_failure(cond_err):
                     print(f"REJECTED: [Req:{request_id}] Booking entered CANCELLATION_REQUESTED during review")
@@ -364,7 +432,27 @@ def handler(event, context):
             )
             
             # 4b. Trigger modular notifications
-            notif_result = handle_notifications(workflow_type, current_status, new_status, request_item, body)
+            if transition == bt.CANCEL:
+                # After the commit: calendar cleanup with the cancellation decision's rules and
+                # one notice per recipient for this direct cancellation.
+                cancel_warnings = bt.direct_cancel_followups(
+                    request_item, request_id, client_id, direct_cancellation_id,
+                    notify_event if workflow_type == WorkflowType.VISIT_BOOKING else None,
+                    plan=tx_plan)
+                cancel_calendar_failed = any(w.get('type') == 'GOOGLE_CALENDAR' for w in cancel_warnings)
+                cancel_calendar_result = {
+                    "status": "calendar_failed" if cancel_calendar_failed else "calendar_deleted",
+                    "message": ("Some calendar events were kept or could not be removed."
+                                if cancel_calendar_failed else "Calendar cleanup completed.")}
+                notif_result = {"success": not cancel_warnings,
+                                "message": ("Cancellation follow-ups completed." if not cancel_warnings
+                                            else "Cancelled; some follow-ups did not complete."),
+                                "warnings": cancel_warnings}
+            elif transition == bt.RESET:
+                # A reset is not a new approval: no customer approval email, no job-creation call.
+                notif_result = {"success": True, "message": "No notification needed."}
+            else:
+                notif_result = handle_notifications(workflow_type, current_status, new_status, request_item, body)
             
             # Release 1: Cascade REQ → JOB status change via shared utility.
             # This replaces the previous inline JOB update and ensures ALL transitions
@@ -372,12 +460,13 @@ def handler(event, context):
             # Cascade is one-directional (REQ → JOB only) to prevent loops.
             from common.cascade import cascade_status_to_job
             remove_worker_on_cascade = (current_status == 'ASSIGNED' and new_status == 'APPROVED')
-            cascade_status_to_job(
-                request_item,
-                new_status,
-                updated_by=updated_by,
-                remove_worker=remove_worker_on_cascade
-            )
+            if not transition:   # transitions wrote their visits atomically above
+                cascade_status_to_job(
+                    request_item,
+                    new_status,
+                    updated_by=updated_by,
+                    remove_worker=remove_worker_on_cascade
+                )
 
             # 5. Trigger Job Creation Lambda if APPROVED
             # --- GOOGLE CALENDAR SYNC LOGIC ---
@@ -433,6 +522,8 @@ def handler(event, context):
                     print(f"WARNING: [Req:{request_id}] Google Calendar sync failed: {sync_err}")
                     calendar_result = {"status": "calendar_failed", "message": str(sync_err)}
 
+            elif transition == bt.CANCEL:
+                calendar_result = cancel_calendar_result
             elif new_status in ['CANCELLED', 'ARCHIVED', 'DELETED']:
                 is_multi_day_req = False
                 if request_item.get('end_date') and request_item.get('start_date') != request_item.get('end_date'):
@@ -484,7 +575,7 @@ def handler(event, context):
                         calendar_result = {"status": "calendar_failed" if failed_count else "calendar_deleted", "message": f"Deleted {deleted_count} child calendar events; {failed_count} failed."}
 
             # --- JOB CREATION LAMBDA TRIGGER ---
-            if new_status == 'APPROVED':
+            if new_status == 'APPROVED' and transition != bt.RESET:
                 try:
                     lambda_client = boto3.client('lambda')
                     job_fn_name = os.environ.get('JOB_FUNCTION_NAME')

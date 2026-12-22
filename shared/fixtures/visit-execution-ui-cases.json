@@ -1,0 +1,484 @@
+{
+  "_contract": "B2 visit execution UI cases shared by the web and mobile helper tests; checked against the backend rules in tests/backend/test_b2_visit_execution_rules.py",
+  "cases": [
+    {
+      "name": "future visit date",
+      "now": "2026-12-15T16:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-16"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-16T15:30:00Z",
+          "window_end_at": "2026-12-16T20:30:00Z",
+          "start_deadline_at": "2026-12-17T05:00:00Z",
+          "start_available_label": "Wed, Dec 16 at 10:30 AM",
+          "window_end_label": "Wed, Dec 16 at 3:30 PM",
+          "start_deadline_label": "Thu, Dec 17 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "NOT_YET"
+      }
+    },
+    {
+      "name": "before window start",
+      "now": "2026-12-15T15:29:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "NOT_YET"
+      }
+    },
+    {
+      "name": "window start boundary",
+      "now": "2026-12-15T15:30:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": null
+      }
+    },
+    {
+      "name": "during window",
+      "now": "2026-12-15T16:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": null
+      }
+    },
+    {
+      "name": "late start after window end",
+      "now": "2026-12-15T21:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": "LATE"
+      }
+    },
+    {
+      "name": "started, not completed",
+      "now": "2026-12-15T16:10:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15",
+        "started_at": "2026-12-15T16:00:00+00:00"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "started_at": "2026-12-15T16:00:00+00:00",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": true,
+        "notice": null
+      }
+    },
+    {
+      "name": "completed",
+      "now": "2026-12-15T17:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "COMPLETED",
+        "occurrence_date": "2026-12-15",
+        "started_at": "2026-12-15T16:00:00+00:00",
+        "completed_at": "2026-12-15T16:20:00+00:00"
+      },
+      "job": {
+        "status": "COMPLETED",
+        "started_at": "2026-12-15T16:00:00+00:00",
+        "completed_at": "2026-12-15T16:20:00+00:00",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "COMPLETED"
+      }
+    },
+    {
+      "name": "cancelled",
+      "now": "2026-12-15T16:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "CANCELLED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "CANCELLED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "CANCELLED"
+      }
+    },
+    {
+      "name": "not assigned",
+      "now": "2026-12-15T16:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "JOB_CREATED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "JOB_CREATED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "NOT_ASSIGNED"
+      }
+    },
+    {
+      "name": "overnight before 21:00",
+      "now": "2026-12-21T01:00:00Z",
+      "backend_job": {
+        "service_type": "OVERNIGHT",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-20",
+        "occurrence_schedule_mode": "fixed",
+        "canonical_schedule_mode": "fixed",
+        "canonical_fixed_start_time": "21:00",
+        "canonical_fixed_end_time": "07:00",
+        "canonical_crosses_midnight": true
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-21T02:00:00Z",
+          "window_end_at": "2026-12-21T12:00:00Z",
+          "start_deadline_at": "2026-12-21T12:00:00Z",
+          "start_available_label": "Sun, Dec 20 at 9:00 PM",
+          "window_end_label": "Mon, Dec 21 at 7:00 AM",
+          "start_deadline_label": "Mon, Dec 21 at 7:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "NOT_YET"
+      }
+    },
+    {
+      "name": "DST start day morning",
+      "now": "2026-03-08T10:30:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MORNING",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-03-08"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-03-08T10:30:00Z",
+          "window_end_at": "2026-03-08T13:30:00Z",
+          "start_deadline_at": "2026-03-09T04:00:00Z",
+          "start_available_label": "Sun, Mar 8 at 6:30 AM",
+          "window_end_label": "Sun, Mar 8 at 9:30 AM",
+          "start_deadline_label": "Mon, Mar 9 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": null
+      }
+    },
+    {
+      "name": "legacy server without execution block",
+      "now": "2026-12-15T16:00:00Z",
+      "backend_job": null,
+      "job": {
+        "status": "ASSIGNED"
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": null
+      }
+    },
+    {
+      "name": "late start later the same business date",
+      "now": "2026-12-16T04:59:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": "LATE"
+      }
+    },
+    {
+      "name": "missed: next business date cannot start",
+      "now": "2026-12-16T05:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "MISSED"
+      }
+    },
+    {
+      "name": "overnight inside window after midnight",
+      "now": "2026-12-21T08:00:00Z",
+      "backend_job": {
+        "service_type": "OVERNIGHT",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-20",
+        "occurrence_schedule_mode": "fixed",
+        "canonical_schedule_mode": "fixed",
+        "canonical_fixed_start_time": "21:00",
+        "canonical_fixed_end_time": "07:00",
+        "canonical_crosses_midnight": true
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-21T02:00:00Z",
+          "window_end_at": "2026-12-21T12:00:00Z",
+          "start_deadline_at": "2026-12-21T12:00:00Z",
+          "start_available_label": "Sun, Dec 20 at 9:00 PM",
+          "window_end_label": "Mon, Dec 21 at 7:00 AM",
+          "start_deadline_label": "Mon, Dec 21 at 7:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": true,
+        "canComplete": false,
+        "notice": null
+      }
+    },
+    {
+      "name": "overnight after configured window end cannot start",
+      "now": "2026-12-21T12:00:00Z",
+      "backend_job": {
+        "service_type": "OVERNIGHT",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-20",
+        "occurrence_schedule_mode": "fixed",
+        "canonical_schedule_mode": "fixed",
+        "canonical_fixed_start_time": "21:00",
+        "canonical_fixed_end_time": "07:00",
+        "canonical_crosses_midnight": true
+      },
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-21T02:00:00Z",
+          "window_end_at": "2026-12-21T12:00:00Z",
+          "start_deadline_at": "2026-12-21T12:00:00Z",
+          "start_available_label": "Sun, Dec 20 at 9:00 PM",
+          "window_end_label": "Mon, Dec 21 at 7:00 AM",
+          "start_deadline_label": "Mon, Dec 21 at 7:00 AM"
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "MISSED"
+      }
+    },
+    {
+      "name": "cancellation pending blocks a new start",
+      "now": "2026-12-15T16:00:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15"
+      },
+      "parent_status": "CANCELLATION_REQUESTED",
+      "job": {
+        "status": "ASSIGNED",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM",
+          "cancellation_pending": true
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": false,
+        "notice": "CANCELLATION_PENDING"
+      }
+    },
+    {
+      "name": "cancellation pending: started visit can complete",
+      "now": "2026-12-15T16:30:00Z",
+      "backend_job": {
+        "service_type": "WALK_20MIN",
+        "occurrence_window": "MIDDAY",
+        "status": "ASSIGNED",
+        "occurrence_date": "2026-12-15",
+        "started_at": "2026-12-15T16:00:00+00:00"
+      },
+      "parent_status": "CANCELLATION_REQUESTED",
+      "job": {
+        "status": "ASSIGNED",
+        "started_at": "2026-12-15T16:00:00+00:00",
+        "execution": {
+          "start_available_at": "2026-12-15T15:30:00Z",
+          "window_end_at": "2026-12-15T20:30:00Z",
+          "start_deadline_at": "2026-12-16T05:00:00Z",
+          "start_available_label": "Tue, Dec 15 at 10:30 AM",
+          "window_end_label": "Tue, Dec 15 at 3:30 PM",
+          "start_deadline_label": "Wed, Dec 16 at 12:00 AM",
+          "cancellation_pending": true
+        }
+      },
+      "expected": {
+        "canStart": false,
+        "canComplete": true,
+        "notice": null
+      }
+    }
+  ]
+}
