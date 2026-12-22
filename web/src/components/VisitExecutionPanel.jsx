@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getAdminRequest, startJob, completeJob } from '../api/client';
+import { visitActionState, visitProgress } from '../utils/visitExecution';
 
 /**
  * R2: Start / Complete for each exact visit of a scheduled booking (web).
@@ -87,8 +88,11 @@ const VisitExecutionPanel = ({ request, userRole, userEmail, selectedJobId = nul
     setMessage(null);
     try {
       if (kind === 'start') {
-        await startJob(job.job_id, job.request_id || reqId);
-        setMessage({ type: 'success', text: 'Visit started.' });
+        const result = await startJob(job.job_id, job.request_id || reqId);
+        // B2: the server records a late start and explains it.
+        setMessage(result?.warning
+          ? { type: 'warning', text: `Visit started. ${result.warning}` }
+          : { type: 'success', text: 'Visit started.' });
       } else {
         await completeJob(job.job_id, job.request_id || reqId, notes[job.job_id] || '');
         setNotes((prev) => ({ ...prev, [job.job_id]: '' }));
@@ -139,6 +143,9 @@ const VisitExecutionPanel = ({ request, userRole, userEmail, selectedJobId = nul
             const started = Boolean(job.started_at) || statusUpper === 'IN_PROGRESS';
             const hasExactId = typeof job.job_id === 'string' && job.job_id.trim().length > 0;
             const isSelected = Boolean(selectedJobId && hasExactId && selectedJobId === job.job_id);
+            // B2: Start only when the server schedule allows it; Complete only after Start.
+            // AG-4B: never offer an action without the exact visit identity.
+            const state = visitActionState(job);
             const busy = busyJob === job.job_id;
             const label = `Visit ${job.occurrence_index || idx + 1} – ${formatDay(job.occurrence_date)}`;
             return (
@@ -161,22 +168,30 @@ const VisitExecutionPanel = ({ request, userRole, userEmail, selectedJobId = nul
                       </span>
                     )}
                     <div className="micro-text">
-                      {done ? 'Completed' : cancelled ? 'Cancelled' : started ? 'In progress' : 'Not started'}
+                      {done ? 'Completed' : cancelled ? 'Cancelled' : started ? 'In Progress' : 'Not started'}
+                      {visitProgress(job).lateStart && (
+                        <span className="visit-late-start" data-testid={`visit-late-${job.job_id}`}> · Late start</span>
+                      )}
                       {job.worker_name ? ` · ${job.worker_name}` : ''}
                     </div>
+                    {!done && state.message && (
+                      <div className="micro-text visit-execution-note" data-testid={`visit-note-${job.job_id}`}>{state.message}</div>
+                    )}
                   </div>
-                  {!terminal && hasExactId && (
+                  {!terminal && hasExactId && (state.canStart || state.canComplete) && (
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      {!started && (
+                      {state.canStart && (
                         <button type="button" className="button-secondary btn-visit-start" disabled={Boolean(busyJob)}
                           onClick={() => act(job, 'start')} aria-label={`Start ${label}`}>
                           {busy ? 'Starting…' : 'Start Visit'}
                         </button>
                       )}
-                      <button type="button" className="button-primary btn-visit-complete" disabled={Boolean(busyJob)}
-                        onClick={() => act(job, 'complete')} aria-label={`Complete ${label}`}>
-                        {busy ? 'Saving…' : 'Complete Visit'}
-                      </button>
+                      {state.canComplete && (
+                        <button type="button" className="button-primary btn-visit-complete" disabled={Boolean(busyJob)}
+                          onClick={() => act(job, 'complete')} aria-label={`Complete ${label}`}>
+                          {busy ? 'Saving…' : 'Complete Visit'}
+                        </button>
+                      )}
                     </div>
                   )}
                   {!terminal && !hasExactId && (
@@ -185,7 +200,7 @@ const VisitExecutionPanel = ({ request, userRole, userEmail, selectedJobId = nul
                     </span>
                   )}
                 </div>
-                {!terminal && hasExactId && (
+                {!terminal && hasExactId && state.canComplete && (
                   <div style={{ marginTop: '8px' }}>
                     <label className="micro-text" htmlFor={`visit-notes-${job.job_id}`}>Visit notes (optional)</label>
                     <textarea id={`visit-notes-${job.job_id}`} rows="2" maxLength={500}

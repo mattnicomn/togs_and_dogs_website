@@ -840,7 +840,17 @@ def test_26_missing_referenced_job_is_never_created(env):
     env.seed('c26', status='CANCELLATION_REQUESTED', prior='ASSIGNED', worker_id='w1',
              jobs=[('j1', 'ASSIGNED', 'w1'), ('j3', 'COMPLETED', 'w1')],
              job_ids=['j1', 'j-ghost', 'j3'])
-    res = decide('c26', 'APPROVE')
+    # B2: a linked visit that cannot be found refuses the APPROVE before any change.
+    before = env.req('c26')
+    refused = decide('c26', 'APPROVE')
+    assert refused['statusCode'] == 409 and body_of(refused)['code'] == ch.CODE_VISIT_STATE_UNKNOWN
+    assert env.req('c26') == before and env.job('j-ghost', 'c26') is None
+    assert env.job('j1', 'c26')['status'] == 'ASSIGNED'
+    env.sns.assert_not_called(); env.notify.assert_not_called()
+    # A JOB that disappears after the guard read (simulated by bypassing the guard) is still
+    # never recreated by the cascade.
+    with patch.object(ch, '_visits_in_progress', return_value=[]):
+        res = decide('c26', 'APPROVE')
     assert res['statusCode'] == 200
     assert env.job('j-ghost', 'c26') is None                    # no stub JOB
     assert env.job('j1', 'c26')['status'] == 'CANCELLED'        # existing job cancelled
@@ -851,7 +861,7 @@ def test_26_missing_referenced_job_is_never_created(env):
     assert body_of(res)['warnings'][0]['code'] == 'JOB_MISSING'
     assert 'j-ghost' not in body_of(res)['warnings'][0]['error']
     assert [f['type'] for f in env.req('c26')['sync_failures']] == ['JOB_MISSING']
-    # Replay keeps it missing and still sends nothing twice.
+    # Replay keeps it missing and still sends nothing twice (a replay never re-runs the guard).
     replay = decide('c26', 'APPROVE')
     assert body_of(replay)['idempotent_replay'] is True
     assert env.job('j-ghost', 'c26') is None
@@ -876,7 +886,9 @@ class _StaleJobReadTable:
 def test_27_job_deleted_after_read_is_not_recreated(env):
     env.seed('c27', status='CANCELLATION_REQUESTED', prior='ASSIGNED', job_ids=['j-gone'])
     stale = {'PK': 'JOB#j-gone', 'SK': 'REQ#c27', 'company_id': TENANT, 'status': 'ASSIGNED'}
-    with patch('common.cascade.table', _StaleJobReadTable(env.table, 'JOB#j-gone', stale)):
+    stale_table = _StaleJobReadTable(env.table, 'JOB#j-gone', stale)
+    # B2: the in-progress guard and the cascade both read the JOB before it is deleted.
+    with patch('common.cascade.table', stale_table), patch.object(ch, 'table', stale_table):
         res = decide('c27', 'APPROVE')
     assert res['statusCode'] == 200
     assert env.job('j-gone', 'c27') is None

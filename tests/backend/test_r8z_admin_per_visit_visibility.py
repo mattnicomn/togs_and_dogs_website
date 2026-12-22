@@ -35,7 +35,8 @@ MOCK_JOBS = {
         "worker_name": "Sitter A",
         "client_id": "client-123",
         "occurrence_date": "2026-06-10",
-        "occurrence_index": 1
+        "occurrence_index": 1,
+        "started_at": "2026-06-10T15:00:00+00:00",  # B2: completion requires a recorded start
     }
 }
 

@@ -12,6 +12,7 @@ from common.tenant_read_scope import (
 )
 from common.entitlement import EntitlementDenied
 from common.audit import log_action
+from common import visit_execution
 import uuid
 import secrets
 import string
@@ -396,6 +397,9 @@ def _build_job_occurrence_summary(request_item, event, role, user_email):
             'completed_at': job_record.get('completed_at'),
             'completed_by': job_record.get('completed_by'),
             'visit_notes': job_record.get('visit_notes'),
+            'start_timing': job_record.get('start_timing'),
+            # B2: server-computed schedule/eligibility (display only; actions re-check).
+            'execution': visit_execution.describe(job_record, parent_status=request_item.get('status')),
         })
 
     jobs_summary.sort(key=_job_occurrence_sort_key)
@@ -528,6 +532,18 @@ def handler(event, context):
             from common.db import table as items_table
             from boto3.dynamodb.conditions import Key
             
+            # B3/B4: the client's own booking visits (strict allowlist projection). Served as a
+            # view of the routed GET /client/requests until /client/requests/{id}/visits exists.
+            if http_method == 'GET' and (
+                    (path == '/client/requests' and query_params.get('view') == 'visits')
+                    or (path.startswith('/client/requests/') and path.rstrip('/').endswith('/visits'))):
+                from common import visit_reads
+                visit_request_id = query_params.get('request_id') or path_params.get('requestId')
+                if not visit_request_id:
+                    parts = [p for p in path.split('/') if p]
+                    visit_request_id = parts[2] if len(parts) == 4 else None
+                return visit_reads.handle_client_visits(event, client_id, company_id, visit_request_id)
+
             if http_method == 'GET' and path == '/client/requests':
                 # Fetch only requests belonging to this client using table scan with filter
                 # (Since requests use PK=REQ#..., we scan and filter by client_id)
@@ -2528,6 +2544,11 @@ def handler(event, context):
 
 
         if http_method == 'GET':
+            # B3/B4 visit-level reads (owner/admin queues and counts, staff schedule). Served as
+            # views of the routed GET /admin/requests; canonical paths are accepted for later routes.
+            from common import visit_reads
+            if visit_reads.is_visit_read(path, query_params):
+                return visit_reads.handle_admin_get(event, query_params, path)
 
 
             request_id = path_params.get('requestId')
@@ -2571,7 +2592,22 @@ def handler(event, context):
                     if occurrence_summary is not None:
                         item['job_completion_summary'] = occurrence_summary
 
+                    extras = None
+                    if role in ('owner', 'admin'):
+                        # B3/B4: mixed-outcome summary, available cancellation history and
+                        # follow-up (recovery) state, from strongly consistent visit reads.
+                        try:
+                            from common import visit_reads
+                            from common.tenant_read_scope import effective_record_company
+                            extras = visit_reads.booking_detail_extras(
+                                table, item, effective_record_company(item))
+                        except Exception as extras_err:
+                            print(f"WARNING: visit summary unavailable: {type(extras_err).__name__}")
+                            extras = {"visit_summary": {"outcome": "UNAVAILABLE"}}
+
                     item = sanitize_booking_for_role(item, role)
+                    if extras:
+                        item = dict(item, **extras)
                     return success(item, event)
                 return not_found(f"Request {request_id} not found", event)
 
@@ -3452,6 +3488,15 @@ def handler(event, context):
             if role == 'staff' and not _staff_can_start(job):
                 return error(403, "You can only start visits assigned to you.", event)
 
+            def _visit_conflict(code, message):
+                return format_response(409, {"error": message, "code": code}, event)
+
+            # B2: a completed or cancelled visit can never be (re)started.
+            if (job.get('status') == 'COMPLETED' or job.get('completed_at')
+                    or job.get('status') == 'CANCELLED'):
+                _ok, _code, _msg, _t, _s = visit_execution.evaluate_start(job)
+                return _visit_conflict(_code, _msg)
+
             # A replay returns the original authoritative timestamp without another write.
             if job.get('started_at'):
                 return success({
@@ -3465,30 +3510,62 @@ def handler(event, context):
                 }, event)
 
             current_status = job.get('status') or 'JOB_CREATED'
-            if current_status != 'ASSIGNED':
-                return bad_request(f"Cannot start job in status: {current_status}", event)
 
-            now = datetime.now(timezone.utc).isoformat()
+            # B2 (owner decision 2026-12-17): a pending cancellation request on the parent
+            # booking blocks new starts. The parent booking must be identifiable and owned by
+            # the same tenant; otherwise the start fails closed. The JOB write and a
+            # ConditionCheck on the parent run as ONE TransactWriteItems call, so a
+            # cancellation request can never land between the check and the write.
+            # IAM dependency: the ConditionCheck needs dynamodb:ConditionCheckItem on the data
+            # table (not yet granted to the Lambda role; deploy-blocking, see the PR).
+            if current_status != 'ASSIGNED':
+                _ok, _code, _msg, _t, _s = visit_execution.evaluate_start(job)
+                return _visit_conflict(_code, _msg)
+            client_id = job.get('client_id')
+            if not isinstance(client_id, str) or not client_id:
+                return _visit_conflict(visit_execution.VISIT_BOOKING_UNKNOWN,
+                                       "This visit's booking could not be verified. Ask the office to fix it.")
+            parent_key = {'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{client_id}"}
+            parent_item = table.get_item(Key=parent_key, ConsistentRead=True).get('Item')
+            if not isinstance(parent_item, dict) or not parent_item:
+                return _visit_conflict(visit_execution.VISIT_BOOKING_UNKNOWN,
+                                       "This visit's booking could not be verified. Ask the office to fix it.")
+            try:
+                _vto(parent_item, event)
+            except PermissionError:
+                return error(403, "Forbidden", event)
+            parent_status = parent_item.get('status')
+
+            # B2: authoritative server time + business timezone decide eligibility.
+            now_dt = visit_execution.utc_now()
+            allowed, code, message, start_timing, schedule = visit_execution.evaluate_start(
+                job, now_dt, parent_status=parent_status)
+            if not allowed:
+                return _visit_conflict(code, message)
+
+            now = now_dt.isoformat()
             audit_entry = {
                 "action": "JOB_STARTED",
                 "timestamp": now,
                 "updated_by": started_by,
                 "job_id": job_id,
                 "request_id": request_id,
+                "start_timing": start_timing,
+                "scheduled_start": schedule["start"].isoformat(),
+                "scheduled_end": schedule["end"].isoformat(),
             }
 
             try:
-                table.update_item(
-                    Key=job_key,
-                    UpdateExpression=(
-                        "SET started_at = :sat, started_by = :sby, updated_at = :now, "
+                visit_execution.start_visit_transaction(
+                    table, job_key, parent_key, parent_item,
+                    update_expression=(
+                        "SET started_at = :sat, started_by = :sby, start_timing = :st, updated_at = :now, "
                         "updated_by = :ub, audit_log = list_append(if_not_exists(audit_log, :empty_list), :n)"
                     ),
-                    ConditionExpression="attribute_not_exists(started_at) AND #stat = :assigned",
-                    ExpressionAttributeNames={"#stat": "status"},
-                    ExpressionAttributeValues={
+                    values={
                         ":sat": now,
                         ":sby": started_by,
+                        ":st": start_timing,
                         ":now": now,
                         ":ub": started_by,
                         ":n": [audit_entry],
@@ -3498,9 +3575,12 @@ def handler(event, context):
                 )
             except Exception as start_err:
                 error_code = getattr(start_err, 'response', {}).get('Error', {}).get('Code')
-                if error_code != 'ConditionalCheckFailedException':
-                    print(f"ERROR: Failed to start JOB#{job_id}: {start_err}")
+                if error_code not in ('ConditionalCheckFailedException', 'TransactionCanceledException'):
+                    print(f"ERROR: Failed to start JOB#{job_id}: {type(start_err).__name__}")
                     return internal_error("Failed to start visit", event)
+                # The parent may have changed (e.g. a cancellation request) since it was read.
+                latest_parent = table.get_item(Key=parent_key, ConsistentRead=True).get('Item') or {}
+                parent_status = latest_parent.get('status') if isinstance(latest_parent, dict) else None
 
                 # A competing Start or terminal transition won. Read strongly so a
                 # successful competing Start resolves as an idempotent replay.
@@ -3527,18 +3607,24 @@ def handler(event, context):
                         "idempotent_replay": True,
                     }, event)
 
-                latest_status = latest.get('status') or 'JOB_CREATED'
-                return bad_request(f"Cannot start job in status: {latest_status}", event)
+                _ok, _code, _msg, _t, _s = visit_execution.evaluate_start(
+                    latest, visit_execution.utc_now(), parent_status=parent_status)
+                return _visit_conflict(_code or visit_execution.VISIT_NOT_ASSIGNED,
+                                       _msg or "This visit changed. Refresh and try again.")
 
-            return success({
+            response = {
                 "message": "Visit started successfully.",
                 "job_id": job_id,
                 "request_id": request_id,
                 "status": current_status,
                 "started_at": now,
                 "started_by": started_by,
+                "start_timing": start_timing,
                 "idempotent_replay": False,
-            }, event)
+            }
+            if start_timing == visit_execution.START_LATE:
+                response["warning"] = visit_execution.late_start_warning(schedule)
+            return success(response, event)
 
         elif http_method == 'POST' and '/admin/job/complete' in path:
 
@@ -3609,25 +3695,59 @@ def handler(event, context):
                     "remaining_active_jobs": remaining
                 }, event)
                 
-            if current_status not in ['ASSIGNED', 'JOB_CREATED', 'SCHEDULED', 'PENDING']:
-                return bad_request(f"Cannot complete job in status: {current_status}", event)
-                
-            # 4. Update JOB to COMPLETED
-            now = datetime.utcnow().isoformat()
-            update_expr = "SET #stat = :s, completed_at = :cat, completed_by = :cby, updated_at = :now"
-            expr_vals = {":s": "COMPLETED", ":cat": now, ":cby": user_email, ":now": now}
+            # B2: completion requires an ASSIGNED, started, not-cancelled visit.
+            allowed, code, message = visit_execution.evaluate_complete(job)
+            if not allowed:
+                return format_response(409, {"error": message, "code": code}, event)
+
+            # 4. Update JOB to COMPLETED (timezone-aware UTC, conditional: exactly once)
+            now = visit_execution.utc_now().isoformat()
+            complete_audit = {
+                "action": "JOB_COMPLETED",
+                "timestamp": now,
+                "updated_by": user_email,
+                "job_id": job_id,
+                "request_id": request_id,
+                "started_at": job.get('started_at'),
+            }
+            update_expr = ("SET #stat = :s, completed_at = :cat, completed_by = :cby, updated_at = :now, "
+                           "audit_log = list_append(if_not_exists(audit_log, :empty_list), :a)")
+            expr_vals = {":s": "COMPLETED", ":cat": now, ":cby": user_email, ":now": now,
+                         ":a": [complete_audit], ":empty_list": [], ":assigned": "ASSIGNED"}
             expr_names = {"#stat": "status"}
             
             if visit_notes:
                 update_expr += ", visit_notes = :vn"
                 expr_vals[":vn"] = visit_notes
-                
-            table.update_item(
-                Key={'PK': f"JOB#{job_id}", 'SK': f"REQ#{request_id}"},
-                UpdateExpression=update_expr,
-                ExpressionAttributeNames=expr_names,
-                ExpressionAttributeValues=expr_vals
-            )
+
+            try:
+                table.update_item(
+                    Key={'PK': f"JOB#{job_id}", 'SK': f"REQ#{request_id}"},
+                    UpdateExpression=update_expr,
+                    ConditionExpression=("#stat = :assigned AND attribute_exists(started_at) "
+                                         "AND attribute_not_exists(completed_at)"),
+                    ExpressionAttributeNames=expr_names,
+                    ExpressionAttributeValues=expr_vals
+                )
+            except Exception as complete_err:
+                error_code = getattr(complete_err, 'response', {}).get('Error', {}).get('Code')
+                if error_code != 'ConditionalCheckFailedException':
+                    print(f"ERROR: Failed to complete JOB#{job_id}: {type(complete_err).__name__}")
+                    return internal_error("Failed to complete visit", event)
+                latest = table.get_item(Key={'PK': f"JOB#{job_id}", 'SK': f"REQ#{request_id}"},
+                                        ConsistentRead=True).get('Item') or {}
+                if latest.get('status') == 'COMPLETED':
+                    # A concurrent Complete won: report it without a second write.
+                    return success({
+                        "message": "Already completed",
+                        "job_id": job_id,
+                        "status": "COMPLETED",
+                        "completed_at": latest.get('completed_at'),
+                        "idempotent_replay": True,
+                    }, event)
+                _ok, _code, _msg = visit_execution.evaluate_complete(latest)
+                return format_response(409, {"error": _msg or "This visit changed. Refresh and try again.",
+                                             "code": _code or visit_execution.VISIT_NOT_ASSIGNED}, event)
             
             # Audit log
             log_action(
@@ -3684,26 +3804,47 @@ def handler(event, context):
                 })
 
             parent_status = parent_req.get('status')
-            if all_completed and parent_status != 'COMPLETED':
+            base_update_expr, base_vals = parent_update_expr, dict(parent_expr_vals)
+            # B2: completing the last visit while a cancellation is pending (or after it was
+            # approved) must not overwrite that decision state; the rollup status write is
+            # conditioned on the parent status it observed, so a concurrent decision wins.
+            rollup = (all_completed and parent_status != 'COMPLETED'
+                      and parent_status not in ('CANCELLATION_REQUESTED', 'CANCELLED'))
+            rollup_condition = {}
+            if rollup:
                 # Auto-rollup: complete parent
                 parent_update_expr += ", #stat = :s, completed_at = :cat, completed_by = :cby"
                 parent_expr_vals.update({
                     ":s": "COMPLETED",
                     ":cat": now,
-                    ":cby": user_email
+                    ":cby": user_email,
+                    ":obs": parent_status,
                 })
                 parent_expr_names["#stat"] = "status"
+                rollup_condition = {"ConditionExpression": "#stat = :obs"}
                 parent_status = "COMPLETED"
 
-            table.update_item(
-                Key={'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{job.get('client_id')}"},
-                UpdateExpression=parent_update_expr,
-                ExpressionAttributeValues=parent_expr_vals,
-                **(dict(ExpressionAttributeNames=parent_expr_names) if parent_expr_names else {})
-            )
+            parent_key = {'PK': f"REQ#{request_id}", 'SK': f"CLIENT#{job.get('client_id')}"}
+            try:
+                table.update_item(
+                    Key=parent_key,
+                    UpdateExpression=parent_update_expr,
+                    ExpressionAttributeValues=parent_expr_vals,
+                    **(dict(ExpressionAttributeNames=parent_expr_names) if parent_expr_names else {}),
+                    **rollup_condition
+                )
+            except Exception as rollup_err:
+                rollup_code = getattr(rollup_err, 'response', {}).get('Error', {}).get('Code')
+                if not (rollup and rollup_code == 'ConditionalCheckFailedException'):
+                    raise
+                # The parent changed concurrently: record the completion counts only.
+                rollup = False
+                parent_status = (table.get_item(Key=parent_key, ConsistentRead=True).get('Item') or {}).get('status')
+                table.update_item(Key=parent_key, UpdateExpression=base_update_expr,
+                                  ExpressionAttributeValues=base_vals)
 
 
-            if all_completed and parent_req.get('status') != 'COMPLETED':
+            if rollup:
                 log_action(
                     event,
                     "AUTO_ROLLUP_COMPLETED",
@@ -3929,6 +4070,67 @@ def handler(event, context):
                             print(f"REJECTED: [AdminBulk] {action} blocked for {actual_pk}: {decision.code} ({decision.reason})")
                             continue
 
+                    # B2 cascade safeguards: a direct cancellation or Back to Approved changes the
+                    # booking and its eligible visits in ONE transaction, refused before any write
+                    # (common.booking_transition). Other actions keep their existing path.
+                    from common import booking_transition as bt
+                    is_request = actual_pk.startswith('REQ#')
+                    tx_request_id = actual_pk[len('REQ#'):] if is_request else None
+                    tx_client_id = actual_sk[len('CLIENT#'):] if actual_sk.startswith('CLIENT#') else actual_sk
+                    def _bulk_repeat_cancel():
+                        # Repeat: no booking write, audit or new cancellation. The idempotent calendar
+                        # cleanup and the claim-keyed notice are re-checked, so an interrupted
+                        # follow-up completes without another business cancellation.
+                        recov = bt.recover_direct_cancellation(_table, current_item, tx_request_id,
+                                                               tx_client_id, notify_event)
+                        results["skipped"] += 1
+                        results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                    "reason": "Already cancelled; follow-ups re-checked.",
+                                                    "code": "ALREADY_CANCELLED",
+                                                    "codes": [w['code'] for w in (recov or [])]})
+
+                    if is_request and action == 'CANCELLED' and prev_status == 'CANCELLED':
+                        _bulk_repeat_cancel()
+                        continue
+                    if is_request and action == 'APPROVED' and prev_status == 'APPROVED':
+                        # A repeated Back to Approved / Approve must not run the default visit cascade
+                        # again (it would reset in-progress visits and resurrect cancelled ones) or
+                        # send another customer notice.
+                        results["skipped"] += 1
+                        results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                    "reason": "Already approved. Nothing was changed.",
+                                                    "code": bt.CODE_ALREADY_APPROVED})
+                        continue
+                    transition = (bt.transition_kind(prev_status, new_status)
+                                  if is_request and action in ('CANCELLED', 'APPROVED') else None)
+                    direct_cancellation_id = None
+                    if transition:
+                        try:
+                            tx_items, tx_plan, direct_cancellation_id = bt.prepare(
+                                _table, current_item, tx_request_id, tx_client_id, transition, new_status,
+                                user_email, now_iso, {"action": f"ADMIN_{action}", "timestamp": now_iso})
+                            refused_code = bt.commit_transition(_table, tx_items)
+                            if not refused_code:
+                                # From here the booking is the committed snapshot.
+                                current_item = bt.committed_parent(tx_plan)
+                        except bt.TransitionRefused as refused:
+                            refused_code = refused.code
+                        except Exception as tx_err:
+                            # Not committed (a transaction writes all or nothing); other records go on.
+                            print(f"ERROR: [AdminBulk] {action} transaction failed for {actual_pk}: "
+                                  f"{type(tx_err).__name__}")
+                            refused_code = bt.CODE_COMMIT_FAILED
+                        if refused_code == bt.CODE_ALREADY_CANCELLED:
+                            _bulk_repeat_cancel()      # a stale read hid an already-applied cancel
+                            continue
+                        if refused_code:
+                            print(f"REJECTED: [AdminBulk] {action} refused for {actual_pk}: {refused_code}")
+                            results["failed" if refused_code == bt.CODE_COMMIT_FAILED else "skipped"] += 1
+                            results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                        "reason": bt.MESSAGES[refused_code],
+                                                        "code": refused_code})
+                            continue
+
                     db_success = False
                     effective_new_status = new_status
 
@@ -3992,6 +4194,9 @@ def handler(event, context):
                                 effective_new_status = prev_status
                             except Exception as e:
                                 print(f"ERROR: [{action}] Failed updating {actual_pk}: {e}")
+                    elif transition:
+                        db_success = True   # committed by the booking transition above
+                        effective_new_status = new_status
                     else:
                         extra_attrs = {}
                         if action == 'DELETE':
@@ -4031,6 +4236,16 @@ def handler(event, context):
                                                 UpdateExpression="SET google_event_id = :gid",
                                                 ExpressionAttributeValues={":gid": cal_res['event_id']}
                                             )
+                            elif transition == bt.CANCEL:
+                                # After the commit: calendar cleanup with the cancellation
+                                # decision's rules and one notice per recipient for this direct
+                                # cancellation.
+                                follow = bt.direct_cancel_followups(current_item, tx_request_id, tx_client_id,
+                                                                    direct_cancellation_id, notify_event)
+                                if follow:
+                                    results['failures'].append({'record': f'{actual_pk}/{actual_sk}',
+                                                                'reason': 'Cancelled; some follow-ups did not complete.',
+                                                                'codes': [w['code'] for w in follow]})
                             elif effective_new_status in ['CANCELLED', 'ARCHIVED', 'DELETED']:
                                 if not is_multi_day_req:
                                     eid = current_item.get('google_event_id')
@@ -4071,13 +4286,15 @@ def handler(event, context):
                                                         'reason': 'Calendar operation failed'})
 
                         # Trigger notifications for relevant changes
-                        if effective_new_status == 'APPROVED' and current_item.get('workflow_type') == 'CUSTOMER_INTAKE':
+                        if (effective_new_status == 'APPROVED' and transition != bt.RESET
+                                and current_item.get('workflow_type') == 'CUSTOMER_INTAKE'):
                             notify_event('CUSTOMER_APPROVED', current_item)
-                        elif effective_new_status == 'CANCELLED':
+                        elif effective_new_status == 'CANCELLED' and transition != bt.CANCEL:
                             notify_event('VISIT_CANCELLED', current_item)
                         
                         # Cascade REQ → JOB for admin actions.
-                        if actual_pk.startswith('REQ#') and (current_item.get('job_id') or current_item.get('job_ids')):
+                        if (actual_pk.startswith('REQ#') and not transition
+                                and (current_item.get('job_id') or current_item.get('job_ids'))):
                             try:
                                 from common.cascade import cascade_status_to_job
                                 remove_worker = (prev_status == 'ASSIGNED' and effective_new_status == 'APPROVED')

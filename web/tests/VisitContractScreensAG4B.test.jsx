@@ -243,7 +243,7 @@ describe('AG-4B Web live screen integration for PR #114 rev 4 / PR #116 visit co
         total: 2,
         jobs: [
           { job_id: 'job-mock-0001', request_id: 'req-mock-0001', occurrence_index: 1, occurrence_date: '2027-01-21', status: 'CANCELLED' },
-          { job_id: 'job-mock-0002', request_id: 'req-mock-0001', occurrence_index: 2, occurrence_date: '2027-01-21', status: 'IN_PROGRESS', started_at: '2027-01-21T15:35:00Z' },
+          { job_id: 'job-mock-0002', request_id: 'req-mock-0001', occurrence_index: 2, occurrence_date: '2027-01-21', status: 'ASSIGNED', started_at: '2027-01-21T15:35:00Z' },
         ],
       },
     };

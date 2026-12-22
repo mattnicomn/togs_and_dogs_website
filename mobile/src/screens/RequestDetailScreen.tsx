@@ -21,6 +21,7 @@ import { ConfirmationModal } from '../components/ConfirmationModal';
 import { StaffPickerSheet } from '../components/StaffPickerSheet';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { projectOccurrences, resolveActionJobId } from '../utils/occurrences';
+import { visitActionState, visitProgress } from '../utils/visitExecution';
 import { approvalConfirmation, bookingNextStep, bookingPetLabel, canOfferApproval, canReviewBooking } from '../utils/bookingWorkflow';
 import { AdminQuoteEditor, mergeQuoteRefresh } from '../components/AdminQuoteEditor';
 import { CancellationDecisionPanel } from '../components/CancellationDecisionPanel';
@@ -148,6 +149,8 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
       const result = await startJob(resolution.jobId, request.request_id);
       if (mountedRef.current && sequence === requestSequenceRef.current) {
         rememberConfirmedOccurrence({ ...(occurrence || {}), job_id: resolution.jobId, request_id: request.request_id, status: result.status || occurrence?.status || 'ASSIGNED', started_at: result.started_at, started_by: result.started_by });
+        // B2: the server records a late start and explains it.
+        if (result.warning) Alert.alert('Visit started', result.warning);
       }
     } catch (error: any) {
       try {
@@ -731,12 +734,17 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     occurrence?.contractActions && typeof occurrence.contractActions === 'object'
       ? occurrence.contractActions
       : null;
+  // B2: Start only when the server schedule allows it (server re-checks); Complete only
+  // after a recorded Start. Legacy single-visit bookings follow the same rule.
+  // A legacy single-visit request without a loaded occurrence has no schedule block;
+  // fall back to the request status (no execution block = the server decides).
+  const visitState = visitActionState(occurrence ? { ...occurrence, status: childStatus } : { status: request.status });
+  const visitProgressState = visitProgress(occurrence ? { ...occurrence, status: childStatus } : null);
+  // AG-4B: a visit-contract action block (e.g. a pending booking cancellation) can also
+  // block a start; both the B2 rules and the contract must allow it.
   const isContractStartBlocked = Boolean(contractActions && !contractActions.canStart && !isStarted);
-  const canStartVisit = !isStarted && !occurrence?.legacy && !isContractStartBlocked;
-  const canComplete =
-    contractActions && !isStarted
-      ? Boolean(contractActions.canComplete)
-      : isStarted || Boolean(occurrence?.legacy);
+  const canStartVisit = !isStarted && visitState.canStart && !isContractStartBlocked;
+  const canComplete = visitState.canComplete;
   // Backend RBAC is authoritative: Approve/Decline/Assign are owner/admin-only
   // sensitive transitions. Use an explicit owner/admin allowlist rather than
   // `role !== 'staff'`: the runtime role domain also includes 'client', 'unknown',
@@ -1021,7 +1029,17 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
                 <Text style={styles.selectedDateBannerValue}>🗓️ {selectedDate}</Text>
               </View>
             )}
-            {isStarted && <Text style={styles.datesSubText}>Started {new Date(occurrence.started_at).toLocaleString()}</Text>}
+            {/* B2: a started visit shows as In Progress (display only; no stored status). The
+                start time is the server's business-local label, never the device timezone. */}
+            {isStarted && visitProgressState.inProgress && (
+              <Text style={styles.datesSubText} accessibilityRole="text">In Progress</Text>
+            )}
+            {isStarted && (
+              <Text style={styles.datesSubText}>
+                Started {occurrence?.execution?.started_label || new Date(occurrence.started_at).toLocaleString()}
+                {visitProgressState.lateStart ? ' · Late start' : ''}
+              </Text>
+            )}
             <View style={styles.rowBetween}>
               <Text style={styles.petTitle}>🐾 {formatBookingPetDisplay(request)}</Text>
               <StatusBadge status={request.status} />
@@ -1344,6 +1362,11 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             {mutationError && (
               <View style={styles.footerErrorContainer}>
                 <Text style={styles.footerErrorText}>⚠️ {mutationError}</Text>
+              </View>
+            )}
+            {isAssigned && canExecuteVisits && hasExactJob && !mutationError && visitState.message && (
+              <View style={styles.footerErrorContainer}>
+                <Text style={styles.footerErrorText} accessibilityRole="text">{visitState.message}</Text>
               </View>
             )}
 

@@ -76,6 +76,80 @@ CODE_STATE_CHANGED = 'CANCELLATION_STATE_CHANGED'
 CODE_NOT_PENDING = 'CANCELLATION_NOT_PENDING'
 CODE_LEGACY_PRIOR_STATUS_UNKNOWN = 'LEGACY_PRIOR_STATUS_UNKNOWN'
 CODE_CYCLE_MISMATCH = 'CANCELLATION_CYCLE_MISMATCH'
+CODE_VISIT_IN_PROGRESS = 'CANCELLATION_VISIT_IN_PROGRESS'
+CODE_VISIT_STATE_UNKNOWN = 'CANCELLATION_VISIT_STATE_UNKNOWN'
+UNKNOWN_VISIT = object()
+
+_ABSENT = object()
+
+
+def _linked_visit_ids(item):
+    """B2: the booking's linked visits per ``common.visit_links`` (None when malformed).
+
+    The APPROVE guard, the cascade (``require_existing``) and calendar cleanup all use this
+    one contract, so a visit can never pass the guard and then be skipped by the cascade or
+    calendar cleanup (or the reverse).
+    """
+    from common.visit_links import resolve_linked_visit_ids
+    return resolve_linked_visit_ids(item)
+
+
+def _visits_in_progress(item, request_id):
+    """B2: classify this booking's linked visits before a cancellation APPROVE.
+
+    Returns the ids of the booking's own visits that are started but not completed or
+    cancelled, plus ``UNKNOWN_VISIT`` for every link whose state cannot be confirmed. Any
+    ``UNKNOWN_VISIT`` must refuse the APPROVE before anything is written.
+
+    Each linked JOB is read with a strongly consistent read. A link fails safe
+    (``UNKNOWN_VISIT``) when the booking has no verifiable owner, the link data is malformed,
+    the read fails, the read returns no item, or the item has no verifiable owner. A JOB
+    verifiably owned by another tenant is a confirmed unrelated record: it is not this
+    booking's visit, it never blocks, and it is never read further or changed here.
+    """
+    from common.tenant_read_scope import effective_record_company
+    owner = effective_record_company(item)
+    if owner is None:
+        return [UNKNOWN_VISIT]
+    job_ids = _linked_visit_ids(item)
+    if job_ids is None:
+        return [UNKNOWN_VISIT]
+    found = []
+    for jid in job_ids:
+        try:
+            resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"},
+                                  ConsistentRead=True)
+        except Exception as read_err:
+            print(f"WARNING: [B2] Visit state unreadable: {type(read_err).__name__}")
+            found.append(UNKNOWN_VISIT)
+            continue
+        job_item = resp.get('Item') if isinstance(resp, dict) else None
+        if not isinstance(job_item, dict) or not job_item:
+            found.append(UNKNOWN_VISIT)   # a linked visit that cannot be found
+            continue
+        job_owner = effective_record_company(job_item)
+        if job_owner is None:
+            found.append(UNKNOWN_VISIT)   # unresolved or corrupted tenant tag
+            continue
+        if job_owner != owner:
+            continue   # confirmed unrelated tenant record: not this booking's visit
+        if (job_item.get('started_at') and not job_item.get('completed_at')
+                and job_item.get('status') not in ('COMPLETED', 'CANCELLED')):
+            found.append(jid)
+    return found
+
+
+def _read_visit_strong(jid, request_id):
+    """One linked visit with a strongly consistent read (post-commit calendar cleanup must not
+    mistake a just-cancelled visit for an active one). None when missing or unreadable, which
+    callers treat as an unverifiable visit (its event is kept)."""
+    try:
+        resp = table.get_item(Key={'PK': f"JOB#{jid}", 'SK': f"REQ#{request_id}"}, ConsistentRead=True)
+    except Exception as read_err:
+        print(f"WARNING: [B2] Visit unreadable during calendar cleanup: {type(read_err).__name__}")
+        return None
+    item = resp.get('Item') if isinstance(resp, dict) else None
+    return item if isinstance(item, dict) and item else None
 
 
 def _conflict(code, message, event, **extra):
@@ -313,6 +387,21 @@ def handle_admin_decision(body, event):
     bound_cycle = observed_cycle if isinstance(observed_cycle, str) and observed_cycle else None
 
     if decision == 'APPROVE':
+        # B2 (owner decision 2026-12-17): an already-started visit may still be completed
+        # while a cancellation is pending, so APPROVE is refused while any of this
+        # booking's own visits is in progress. Otherwise the cascade would cancel it
+        # mid-visit and delete its calendar event. DENY is unaffected.
+        in_progress = _visits_in_progress(item, request_id)
+        if any(v is UNKNOWN_VISIT for v in in_progress):
+            return _conflict(
+                CODE_VISIT_STATE_UNKNOWN,
+                "The state of this booking's visits could not be confirmed. Refresh and try again.",
+                event, current_status=CANCELLATION_REQUESTED)
+        if in_progress:
+            return _conflict(
+                CODE_VISIT_IN_PROGRESS,
+                "A visit for this booking is in progress. Complete it before approving the cancellation.",
+                event, current_status=CANCELLATION_REQUESTED)
         new_status = "CANCELLED"
         prior_status = None
     else:
@@ -386,6 +475,35 @@ def handle_admin_decision(body, event):
         condition += " AND attribute_not_exists(#cyc)"
         update_expr += " REMOVE #dcyc"
     audit_entry["cancellation_request_id"] = bound_cycle
+
+    # B2: pin the booking's observed tenant tag. An exact tag must still be the same value; an
+    # absent tag (legacy primary-tenant booking) must still be absent, so no ownership is ever
+    # assigned to, or inferred for, a record that changed after it was validated.
+    names["#cid"] = "company_id"
+    observed_owner = item.get('company_id', _ABSENT)
+    if observed_owner is _ABSENT:
+        condition += " AND attribute_not_exists(#cid)"
+    elif observed_owner is None:
+        condition += " AND attribute_type(#cid, :cid_null_type)"
+        values[":cid_null_type"] = "NULL"
+    else:
+        condition += " AND #cid = :cid"
+        values[":cid"] = observed_owner
+
+    if decision == 'APPROVE':
+        # B2: pin the visit links the in-progress guard checked. If job_ids / job_id changed
+        # after the guard's read, the decision is not applied (reconciled as a 409).
+        for ph_name, ph_value, attr in (('#jids', ':jids', 'job_ids'), ('#jid', ':jid', 'job_id')):
+            names[ph_name] = attr
+            observed_link = item.get(attr, _ABSENT)
+            if observed_link is _ABSENT:
+                condition += f" AND attribute_not_exists({ph_name})"
+            elif observed_link is None:
+                condition += f" AND attribute_type({ph_name}, :null_type)"
+                values[":null_type"] = "NULL"
+            else:
+                condition += f" AND {ph_name} = {ph_value}"
+                values[ph_value] = observed_link
 
     try:
         table.update_item(
@@ -517,22 +635,32 @@ def _run_idempotent_approve_effects(item, request_id, client_id, note_failure):
     except Exception as ex:
         note_failure("JOB_CASCADE", "JOB_CASCADE_FAILED", ex)
 
+    return cleanup_cancelled_booking_calendar(item, request_id, client_id, note_failure)
+
+
+def cleanup_cancelled_booking_calendar(item, request_id, client_id, note_failure):
+    """Calendar cleanup for a CANCELLED booking (decision APPROVE, its replay, and the direct
+    cancellation paths in common.booking_transition). Idempotent; see
+    _run_idempotent_approve_effects for the preservation rules. Returns a user-facing message."""
     # 2. Google Calendar Removal
     from common.google_calendar import delete_event_detailed
     calendar_msg = ""
 
-    job_ids = item.get('job_ids') or []
+    # B2: the same linked-visit contract as the guard and the cascade. Unverifiable links
+    # (possible only on a replay, which does not re-run the guard) make every event ambiguous.
+    resolved_ids = _linked_visit_ids(item)
+    job_ids = resolved_ids if resolved_ids is not None else []
     company_id = item.get('company_id')
     parent_event_id = item.get('google_event_id')
 
     event_to_records = {}   # deletable event id -> records whose stored id is cleared after delete
     protected_ids = set()   # event ids that must never be deleted (completed / unverifiable visits)
-    ambiguous = False       # a visit is missing, unverifiable or not confirmed CANCELLED
+    ambiguous = resolved_ids is None   # a visit is missing, unverifiable or not confirmed CANCELLED
     ambiguous_kept = False  # an event was actually kept because of that ambiguity
     has_completed = False
 
     for jid in job_ids:
-        job_item = get_item(f"JOB#{jid}", f"REQ#{request_id}")
+        job_item = _read_visit_strong(jid, request_id)
         if not isinstance(job_item, dict) or not job_item:
             ambiguous = True
             continue
