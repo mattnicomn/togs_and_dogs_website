@@ -4194,6 +4194,15 @@ def handler(event, context):
                         if outcome in (vc.OUTCOME_REPEAT, vc.OUTCOME_REPEAT_LEGACY):
                             _visit_repeat(committed_visit, visit_op_id)     # lost a race to the same cancellation
                             continue
+                        if outcome in vc.REFUSED_OUTCOMES:
+                            # Completed / in progress (or unreadable status): nothing written, the
+                            # calendar event is kept and no notice is sent.
+                            results["skipped"] += 1
+                            results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                        "reason": vc.REFUSAL_MESSAGES[outcome],
+                                                        "code": outcome})
+                            print(f"REJECTED: [AdminBulk] visit cancel refused for {actual_pk}: {outcome}")
+                            continue
                         db_success = outcome == vc.OUTCOME_CANCELLED
                         if db_success:
                             current_item = committed_visit
