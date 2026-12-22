@@ -4209,7 +4209,8 @@ def handler(event, context):
                                 # decision's rules and one notice per recipient for this direct
                                 # cancellation.
                                 follow = bt.direct_cancel_followups(current_item, tx_request_id, tx_client_id,
-                                                                    direct_cancellation_id, notify_event)
+                                                                    direct_cancellation_id, notify_event,
+                                                                    plan=tx_plan)
                                 if follow:
                                     results['failures'].append({'record': f'{actual_pk}/{actual_sk}',
                                                                 'reason': 'Cancelled; some follow-ups did not complete.',
@@ -4258,7 +4259,12 @@ def handler(event, context):
                                 and current_item.get('workflow_type') == 'CUSTOMER_INTAKE'):
                             notify_event('CUSTOMER_APPROVED', current_item)
                         elif effective_new_status == 'CANCELLED' and transition != bt.CANCEL:
-                            notify_event('VISIT_CANCELLED', current_item)
+                            # N2: a single visit cancelled on its own names only that visit; any
+                            # other record kind gets neutral wording without dates.
+                            from common.notifications import cancellation_summary as csum
+                            cancel_summary = (csum.for_single_visit(current_item, prev_status)
+                                              if actual_pk.startswith('JOB#') else csum.unknown('VISIT'))
+                            notify_event('VISIT_CANCELLED', dict(current_item, cancellation_summary=cancel_summary))
                         
                         # Cascade REQ → JOB for admin actions.
                         if (actual_pk.startswith('REQ#') and not transition

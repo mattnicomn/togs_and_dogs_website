@@ -152,6 +152,32 @@ def _read_visit_strong(jid, request_id):
     return item if isinstance(item, dict) and item else None
 
 
+def _linked_visit_snapshot(item, request_id):
+    """N2: strongly read this booking's own linked visits, keyed by visit id, so the notice can
+    name exactly the visits this cancellation cancelled. Visits of another tenant are left out
+    (never this booking's). None when the links or the booking owner are unverifiable; a
+    missing or unreadable visit maps to None (the summary then becomes UNKNOWN)."""
+    from common.tenant_read_scope import effective_record_company
+    try:
+        owner = effective_record_company(item)
+        job_ids = _linked_visit_ids(item)
+    except Exception:
+        return None
+    if owner is None or job_ids is None:
+        return None
+    snapshot = {}
+    for jid in job_ids:
+        job_item = _read_visit_strong(jid, request_id)
+        if isinstance(job_item, dict):
+            job_owner = effective_record_company(job_item)
+            if job_owner is not None and job_owner != owner:
+                continue
+            if job_owner is None:
+                job_item = None
+        snapshot[jid] = job_item
+    return snapshot
+
+
 def _conflict(code, message, event, **extra):
     body = {"error": message, "code": code}
     body.update({k: v for k, v in extra.items() if v is not None})
@@ -546,8 +572,19 @@ def handle_admin_decision(body, event):
     message_id = None
     calendar_msg = ""
     if decision == 'APPROVE':
+        # N2: which visits this decision cancels (read around the cascade; never fatal).
+        try:
+            visits_before = _linked_visit_snapshot(item, request_id)
+        except Exception:
+            visits_before = None
         # Idempotent steps (also re-run on a same-decision replay).
         calendar_msg = _run_idempotent_approve_effects(item, request_id, client_id, note_failure)
+        try:
+            visits_after = _linked_visit_snapshot(item, request_id) if visits_before is not None else None
+        except Exception:
+            visits_after = None
+        from common.notifications import cancellation_summary as csum
+        cancel_summary = csum.from_visit_snapshots(item, visits_before, visits_after, source='REQUEST')
 
         # Non-idempotent steps: only the invocation that won the decision write runs
         # them, so a replay can never send a duplicate SNS or notification.
@@ -564,7 +601,7 @@ def handle_admin_decision(body, event):
         # sanitized warning; the committed cancellation is never reversed and nothing is
         # resent automatically (B1A per-recipient claims keep deliveries idempotent).
         try:
-            notify_result = notify_event('VISIT_CANCELLED', item)
+            notify_result = notify_event('VISIT_CANCELLED', dict(item, cancellation_summary=cancel_summary))
             if isinstance(notify_result, dict) and notify_result.get('success') is not True:
                 partial = str(notify_result.get('message') or '').startswith('Email sent to ')
                 note_failure("NOTIFICATION", "NOTIFICATION_PARTIAL" if partial else "NOTIFICATION_FAILED")

@@ -44,6 +44,38 @@ class NotificationTemplates:
         return str(value) if not isinstance(value, str) else value
 
     @staticmethod
+    def catalog_service_label(service_type):
+        """Customer-facing long label from the shared service catalog, or None."""
+        try:
+            # common.service_contract is the single approved runtime boundary for the catalog.
+            from common.service_contract import SERVICE_METADATA
+            entry = SERVICE_METADATA.get(str(service_type or '').strip().upper())
+            label = entry.get('labelLong') or entry.get('label') if isinstance(entry, dict) else None
+            return label if isinstance(label, str) and label.strip() else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def format_date_list(dates):
+        """'Jan 21, 2027' / 'Jan 21–23, 2027' / 'Jan 21, Jan 24, 2027' for ISO dates, or ''."""
+        from datetime import datetime
+        parsed = []
+        for d in dates or []:
+            try:
+                parsed.append(datetime.strptime(str(d)[:10], "%Y-%m-%d"))
+            except (TypeError, ValueError):
+                return ''
+        parsed = sorted(set(parsed))
+        if not parsed:
+            return ''
+        fmt = lambda dt, y=False: dt.strftime("%b %d, %Y" if y else "%b %d").replace(" 0", " ")
+        if len(parsed) == 1:
+            return fmt(parsed[0], True)
+        if (parsed[-1] - parsed[0]).days + 1 == len(parsed):
+            return f"{fmt(parsed[0])}–{fmt(parsed[-1], True)}"
+        return ", ".join([fmt(d) for d in parsed[:-1]] + [fmt(parsed[-1], True)])
+
+    @staticmethod
     def normalize_context(context):
         """Safely renders friendly labels for raw data."""
         normalized = dict(context)
@@ -66,7 +98,10 @@ class NotificationTemplates:
             'PET_SITTING': 'Pet Sitting',
             'MEET_GREET': 'Meet & Greet'
         }
-        normalized['service_label'] = friendly_services.get(service_type, service_type.replace('_', ' ').title())
+        # The shared service catalog (shared/contracts -> generated_service_types) is the
+        # authoritative customer-facing label; the local map and title-casing are fallbacks only.
+        normalized['service_label'] = (NotificationTemplates.catalog_service_label(service_type)
+                                       or friendly_services.get(service_type, service_type.replace('_', ' ').title()))
         
         # 3. Date/Time normalization (if present)
         date_val = safe(context.get('start_date'), 'scheduled date') or 'scheduled date'
@@ -590,13 +625,21 @@ class NotificationTemplates:
 
     @staticmethod
     def visit_cancelled(ctx):
-        """Cancellation notification sent to client, staff, and admin. Neutral shared-audience tone."""
+        """Cancellation notice.
+
+        ``audience`` ('client' | 'staff' | 'admin') selects recipient-specific wording; the
+        notification service renders one message per recipient role, so no recipient sees
+        another audience's content. ``cancellation_summary`` (common.notifications.
+        cancellation_summary) lists only the visits cancelled by this operation; UNKNOWN omits
+        dates. Without an audience or summary (direct template use) the original shared
+        wording and booking dates are kept.
+        """
         safe = NotificationTemplates._safe
+        audience = ctx.get('audience') if ctx.get('audience') in ('client', 'staff', 'admin') else None
+        summary = ctx.get('cancellation_summary') if isinstance(ctx.get('cancellation_summary'), dict) else None
         client_name = safe(ctx.get('client_name'), 'a client') or 'a client'
         pet_names = safe(ctx.get('pet_names'), 'pets') or 'pets'
         service_label = safe(ctx.get('service_label'), 'Pet Sitting') or 'Pet Sitting'
-        date_label = safe(ctx.get('date_label'), '') or ''
-        date_heading = safe(ctx.get('date_heading'), 'Date:')
         cancellation_reason = safe(ctx.get('cancellation_reason'), '')
         staff_name = safe(ctx.get('worker_name'), '') or ''
         if not staff_name:
@@ -605,51 +648,107 @@ class NotificationTemplates:
                 staff_name = raw_staff
         portal_url = safe(ctx.get('portal_url'), 'https://toganddogs.usmissionhero.com')
 
-        # Build conditional rows
-        date_row_text = f"- {date_heading} {date_label}\n" if date_label else ""
-        staff_row_text = f"- Assigned Sitter: {staff_name}\n" if staff_name else ""
-        reason_text = ""
-        if cancellation_reason and cancellation_reason not in ['No reason provided.', 'No reason provided']:
-            reason_text = f"- Reason: {cancellation_reason}\n"
+        # Dates: only the visits this operation cancelled (or the legacy booking dates).
+        scope = None
+        if summary is None:
+            date_label = safe(ctx.get('date_label'), '') or ''
+            date_heading = safe(ctx.get('date_heading'), 'Date:')
+        else:
+            scope = summary.get('scope') if summary.get('scope') in ('FULL', 'PARTIAL', 'VISIT') else 'UNKNOWN'
+            dates = summary.get('cancelled_dates') if isinstance(summary.get('cancelled_dates'), list) else []
+            date_label = NotificationTemplates.format_date_list(dates) if scope != 'UNKNOWN' else ''
+            if not date_label:
+                scope = 'UNKNOWN'
+            date_heading = 'Cancelled visits:' if len(dates) > 1 else 'Cancelled visit:'
+        try:
+            completed_count = int((summary or {}).get('completed_count') or 0)
+        except (TypeError, ValueError):
+            completed_count = 0
 
-        subject = f"Your {service_label} Visit Has Been Cancelled — Tog & Dogs"
+        # The customer's own reason belongs to a customer cancellation request only.
+        show_reason = (bool(cancellation_reason)
+                       and cancellation_reason not in ['No reason provided.', 'No reason provided']
+                       and audience != 'staff'
+                       and (summary is None or summary.get('source') == 'REQUEST'))
+
+        if scope is None:
+            lead = "A scheduled visit has been cancelled."
+            lead_html = f"A scheduled <strong>{service_label}</strong> visit has been cancelled."
+        elif scope == 'FULL':
+            lead = f"This {service_label} booking has been cancelled."
+            lead_html = f"This <strong>{service_label}</strong> booking has been cancelled."
+        elif scope == 'PARTIAL':
+            lead = (f"The remaining visits of this {service_label} booking have been cancelled. "
+                    f"Visits already completed are not affected.")
+            lead_html = (f"The remaining visits of this <strong>{service_label}</strong> booking have been "
+                         f"cancelled. Visits already completed are not affected.")
+        elif scope == 'VISIT':
+            lead = (f"A {service_label} visit has been cancelled. "
+                    f"Other visits on this booking are not affected.")
+            lead_html = (f"A <strong>{service_label}</strong> visit has been cancelled. "
+                         f"Other visits on this booking are not affected.")
+        else:
+            lead = (f"This {service_label} booking has been cancelled. "
+                    f"Any visits already completed are not affected.")
+            lead_html = (f"This <strong>{service_label}</strong> booking has been cancelled. "
+                         f"Any visits already completed are not affected.")
+
+        if audience == 'staff':
+            subject = f"Visit Cancelled: {service_label} for {pet_names} — Tog & Dogs"
+            lead = f"A visit assigned to you was cancelled. {lead}"
+            lead_html = f"A visit assigned to you was cancelled. {lead_html}"
+        elif audience == 'admin':
+            subject = f"Booking Cancelled: {client_name} — {service_label}"
+        elif scope == 'PARTIAL':
+            subject = f"Some of Your {service_label} Visits Have Been Cancelled — Tog & Dogs"
+        else:
+            subject = f"Your {service_label} Visit Has Been Cancelled — Tog & Dogs"
+
+        rows = []
+        if audience != 'client':
+            rows.append(("Client:", client_name))
+        rows.append(("Pet(s):", pet_names))
+        rows.append(("Service:", service_label))
+        if date_label:
+            rows.append((date_heading, date_label))
+        if staff_name and audience != 'staff':
+            # Customers see the sitter's first name only.
+            rows.append(("Assigned Sitter:", staff_name.split()[0] if audience == 'client' else staff_name))
+        if audience == 'admin' and scope == 'PARTIAL' and completed_count:
+            rows.append(("Completed visits kept:", str(completed_count)))
+        if audience is None:
+            # Original shared layout: client first.
+            rows.sort(key=lambda r: 0 if r[0] == "Client:" else 1)
+
+        row_text = "".join(f"- {k} {v}\n" for k, v in rows)
+        reason_text = f"- Reason: {cancellation_reason}\n" if show_reason else ""
+        closing = ("If you have questions or need to reschedule, please reply to this email "
+                   "or visit the portal.")
+        if audience == 'staff':
+            closing = "Your schedule in the portal is up to date."
+        elif audience == 'admin':
+            closing = "Review the booking in the portal for follow-ups."
         body_text = (
             f"VISIT CANCELLATION NOTICE\n"
             f"{'=' * 40}\n\n"
             f"Hello,\n\n"
-            f"A scheduled visit has been cancelled.\n\n"
+            f"{lead}\n\n"
             f"DETAILS:\n"
-            f"- Client: {client_name}\n"
-            f"- Pet(s): {pet_names}\n"
-            f"- Service: {service_label}\n"
-            f"{date_row_text}"
-            f"{staff_row_text}"
+            f"{row_text}"
             f"{reason_text}\n"
-            f"If you have questions or need to reschedule, please reply to this email "
-            f"or visit the portal.\n\n"
+            f"{closing}\n\n"
             f"Portal: {portal_url}\n\n"
             f"— Tog & Dogs Notification System"
         )
 
-        # Build conditional HTML rows
-        date_row_html = ""
-        if date_label:
-            date_row_html = f"""
+        rows_html = "".join(
+            f"""
                         <tr>
-                            <td style="padding: 6px 0; font-weight: bold;">{date_heading}</td>
-                            <td style="padding: 6px 0;">{date_label}</td>
-                        </tr>"""
-
-        staff_row_html = ""
-        if staff_name:
-            staff_row_html = f"""
-                        <tr>
-                            <td style="padding: 6px 0; font-weight: bold;">Assigned Sitter:</td>
-                            <td style="padding: 6px 0;">{staff_name}</td>
-                        </tr>"""
-
+                            <td style="padding: 6px 0; font-weight: bold; width: 130px;">{k}</td>
+                            <td style="padding: 6px 0;">{v}</td>
+                        </tr>""" for k, v in rows)
         reason_section_html = ""
-        if cancellation_reason and cancellation_reason not in ['No reason provided.', 'No reason provided']:
+        if show_reason:
             reason_section_html = f"""
                 <div style="background-color: #f8f9fa; border: 1px solid #e9ecef; padding: 15px; border-radius: 8px; margin: 20px 0; font-size: 14px; color: #555;">
                     <p style="margin: 0 0 5px 0; font-weight: bold; color: #2c3e50;">Cancellation Reason:</p>
@@ -667,27 +766,15 @@ class NotificationTemplates:
 
                 <p>Hello,</p>
 
-                <p>A scheduled <strong>{service_label}</strong> visit has been cancelled.</p>
+                <p>{lead_html}</p>
 
                 <div style="background-color: #fdf2f2; border-left: 4px solid #c0392b; padding: 20px; margin: 25px 0; border-radius: 0 8px 8px 0;">
                     <p style="margin: 0 0 12px 0; font-weight: bold; color: #2c3e50;">Cancelled Visit Details</p>
-                    <table style="width: 100%; border-collapse: collapse; font-size: 14px; color: #555;">
-                        <tr>
-                            <td style="padding: 6px 0; font-weight: bold; width: 130px;">Client:</td>
-                            <td style="padding: 6px 0;">{client_name}</td>
-                        </tr>
-                        <tr>
-                            <td style="padding: 6px 0; font-weight: bold;">Pet(s):</td>
-                            <td style="padding: 6px 0;">{pet_names}</td>
-                        </tr>
-                        <tr>
-                            <td style="padding: 6px 0; font-weight: bold;">Service:</td>
-                            <td style="padding: 6px 0;">{service_label}</td>
-                        </tr>{date_row_html}{staff_row_html}
+                    <table style="width: 100%; border-collapse: collapse; font-size: 14px; color: #555;">{rows_html}
                     </table>
                 </div>
                 {reason_section_html}
-                <p>If you have questions or need to reschedule, please reply to this email or visit the portal.</p>
+                <p>{closing}</p>
 
                 <div style="text-align: center; margin: 35px 0;">
                     <a href="{portal_url}" style="background-color: #7f8c8d; color: #ffffff; padding: 14px 30px; text-decoration: none; border-radius: 8px; font-weight: bold; display: inline-block;">View in Portal</a>
@@ -1057,4 +1144,4 @@ class NotificationTemplates:
         </body>
         </html>
         """
-        return subject, body_text, body_html
+        return subject, body_text, body_html

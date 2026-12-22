@@ -316,7 +316,8 @@ def _resolve_potential_recipients_with_reasons(event_type, record, config):
         potential.append({
             "email": email_clean,
             "status": "active",
-            "reason": "Active recipient"
+            "reason": "Active recipient",
+            "role": role
         })
 
     is_welcome_event = event_type in ['WELCOME_INVITE_CLIENT', 'WELCOME_INVITE_STAFF', 'WELCOME_INVITE']
@@ -530,6 +531,11 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                 "details": record.get('details', 'No details provided.'),
                 "portal_url": config.PORTAL_URL if config else 'https://toganddogs.usmissionhero.com',
                 "cancellation_reason": record.get('cancellation_reason') or '',
+                # N2: only the visits this cancellation cancelled; UNKNOWN omits dates.
+                "cancellation_summary": (
+                    (record.get('cancellation_summary') if isinstance(record.get('cancellation_summary'), dict)
+                     else {"scope": "UNKNOWN", "source": None, "cancelled_dates": [], "completed_count": 0})
+                    if event_type == 'VISIT_CANCELLED' else None),
                 # Release 12T Payment Link fields:
                 "payment_url": record.get('stripe_payment_url'),
                 "amount_cents": record.get('payment_amount_cents'),
@@ -541,7 +547,28 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
             }
 
         
-        subject, body_text, body_html = NotificationTemplates.get_template(event_type, context)
+        # Recipient-specific wording: one rendering per recipient role (client / staff / admin),
+        # so no recipient ever receives another audience's content. The first role a recipient
+        # was resolved for wins (least privileged first: client, staff, admin).
+        role_by_email = {}
+        for pot in potential_recipients:
+            if pot.get("status") == "active" and pot.get("role"):
+                role_by_email.setdefault(pot["email"], pot["role"])
+        per_audience = event_type == 'VISIT_CANCELLED'
+        rendered = {}
+
+        def _template_for(recipient):
+            audience = None
+            if per_audience:
+                audience = role_by_email.get(str(recipient).strip().lower()) or 'staff'
+                if audience not in ('client', 'staff', 'admin'):
+                    audience = 'staff'          # most restrictive wording for an unknown role
+            if audience not in rendered:
+                ctx = context if audience is None else dict(context, audience=audience)
+                rendered[audience] = NotificationTemplates.get_template(event_type, ctx)
+            return rendered[audience]
+
+        subject, body_text, body_html = _template_for(recipients[0])
         if not subject:
             msg = f"Notification failed: No template for {event_type}."
             print(f"NOTIFICATION_MISSING_TEMPLATE: {msg}")
@@ -591,11 +618,12 @@ def notify_event(event_type, record=None, previous_record=None, **kwargs):
                     continue
 
             try:
+                r_subject, r_text, r_html = _template_for(r)
                 result = client.send_email(
                     recipients=[r],
-                    subject=subject,
-                    body_text=body_text,
-                    body_html=body_html,
+                    subject=r_subject,
+                    body_text=r_text,
+                    body_html=r_html,
                     event_key=event_key
                 )
             except Exception as send_err:

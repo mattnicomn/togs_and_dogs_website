@@ -355,7 +355,8 @@ def prepare(table, parent, request_id, client_id, kind, new_status, actor, now, 
     return items, plan, direct_id
 
 
-def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, notify, recovery=False):
+def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, notify, recovery=False,
+                            plan=None):
     """After a committed direct cancellation (or a recovery re-run): calendar cleanup with the
     cancellation decision's rules, then at most one VISIT_CANCELLED per recipient for this
     direct cancellation (``notify`` None skips the notice).
@@ -395,6 +396,11 @@ def direct_cancel_followups(parent_snapshot, request_id, client_id, direct_id, n
                 record.pop('worker_id', None)
         # The notification claim key: one notice per recipient per direct cancellation.
         record['cancellation_request_id'] = f"direct-{direct_id}"
+        # N2: the committed plan names exactly the visits this cancellation cancelled. A
+        # recovery re-run has no plan, so its notice omits dates (neutral wording).
+        from common.notifications import cancellation_summary as csum
+        record['cancellation_summary'] = (csum.from_transition_plan(plan, source='DIRECT')
+                                          if plan is not None and not recovery else csum.unknown('DIRECT'))
         try:
             result = notify('VISIT_CANCELLED', record)
             if isinstance(result, dict) and result.get('success') is False:
