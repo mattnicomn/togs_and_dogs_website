@@ -13,6 +13,8 @@ class NotificationTemplates:
         
         if event_type == 'REQUEST_RECEIVED':
             return NotificationTemplates.request_received(friendly_context)
+        elif event_type == 'BOOKING_REQUESTED':
+            return NotificationTemplates.booking_requested(friendly_context)
         elif event_type == 'CUSTOMER_APPROVED':
             return NotificationTemplates.customer_approved(friendly_context)
         elif event_type == 'VISIT_SCHEDULED':
@@ -32,6 +34,8 @@ class NotificationTemplates:
             return NotificationTemplates.welcome_invite_client(friendly_context)
         elif event_type == 'PAYMENT_LINK_EMAIL':
             return NotificationTemplates.payment_link_email(friendly_context)
+        elif event_type == 'QUOTE_SENT':
+            return NotificationTemplates.quote_sent(friendly_context)
         
         return None, None, None
 
@@ -260,7 +264,20 @@ class NotificationTemplates:
         return subject, body_text, body_html
 
     @staticmethod
-    def request_received(ctx):
+    def booking_requested(ctx):
+        """I-1: admin notification when a signed-in client requests a visit from the portal."""
+        return NotificationTemplates.request_received(
+            ctx,
+            heading="New Visit Booking Request",
+            subject_prefix="New Booking Request",
+            text_heading="NEW VISIT BOOKING REQUEST",
+            intro="An existing client requested a visit from the client portal. It is awaiting review.",
+        )
+
+    @staticmethod
+    def request_received(ctx, heading="New Request Received", subject_prefix="New Request",
+                         text_heading="NEW REQUEST RECEIVED",
+                         intro="A new service request has been submitted and is awaiting review."):
         """Admin notification when a new request is submitted. Branded internal template."""
         safe = NotificationTemplates._safe
         client_name = safe(ctx.get('client_name'), 'Unknown Client') or 'Unknown Client'
@@ -283,9 +300,9 @@ class NotificationTemplates:
             contact_parts.append(f"Phone: {client_phone}")
         contact_line = "\n".join(contact_parts) if contact_parts else "No contact info available"
 
-        subject = f"New Request: {client_name} — {service_label}"
+        subject = f"{subject_prefix}: {client_name} — {service_label}"
         body_text = (
-            f"NEW REQUEST RECEIVED\n"
+            f"{text_heading}\n"
             f"{'=' * 40}\n\n"
             f"Client: {client_name}\n"
             f"{contact_line}\n\n"
@@ -333,11 +350,11 @@ class NotificationTemplates:
         <body style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #333; background-color: #f4f7f6; padding: 20px;">
             <div style="max-width: 600px; margin: auto; border: 1px solid #e0e0e0; background-color: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.05);">
                 <div style="text-align: center; margin-bottom: 30px;">
-                    <h1 style="color: #2c3e50; margin: 0; font-size: 24px; font-weight: bold;">New Request Received</h1>
+                    <h1 style="color: #2c3e50; margin: 0; font-size: 24px; font-weight: bold;">{heading}</h1>
                     <div style="width: 50px; height: 4px; background: #e67e22; margin: 15px auto; border-radius: 2px;"></div>
                 </div>
 
-                <p>A new service request has been submitted and is awaiting review.</p>
+                <p>{intro}</p>
 
                 <div style="background-color: #fef9f4; border-left: 4px solid #e67e22; padding: 20px; margin: 25px 0; border-radius: 0 8px 8px 0;">
                     <p style="margin: 0 0 12px 0; font-weight: bold; color: #2c3e50;">Client Information</p>
@@ -1144,4 +1161,79 @@ class NotificationTemplates:
         </body>
         </html>
         """
-        return subject, body_text, body_html
+        return subject, body_text, body_html
+
+    @staticmethod
+    def quote_sent(ctx):
+        """N-C: the customer's quote is ready (sent once per quote revision). Customer only; no
+        payment link, no Stripe data and no internal notes."""
+        import html as _html
+        safe = NotificationTemplates._safe
+        esc = lambda v: _html.escape(str(v), quote=True)
+        client_name = safe(ctx.get('client_name'), 'Valued Client') or 'Valued Client'
+        pet_names = safe(ctx.get('pet_names'), 'your pets') or 'your pets'
+        service_label = safe(ctx.get('service_label'), 'Pet Sitting') or 'Pet Sitting'
+        date_label = safe(ctx.get('date_label'), '') or ''
+        date_heading = safe(ctx.get('date_heading'), 'Date:') or 'Date:'
+        amount = safe(ctx.get('quote_amount_display'), '') or ''
+        portal_url = safe(ctx.get('portal_url'), 'https://toganddogs.usmissionhero.com') or 'https://toganddogs.usmissionhero.com'
+
+        subject = f"Your {service_label} Quote Is Ready — Tog & Dogs"
+        rows = [("Service:", service_label), ("Pet(s):", pet_names)]
+        if date_label and date_label != 'scheduled date':
+            rows.append((date_heading, date_label))
+        if amount:
+            rows.append(("Quoted Price:", amount))
+        body_text = (
+            f"Hi {client_name},\n\n"
+            f"Your quote for {pet_names}'s {service_label} is ready.\n\n"
+            f"QUOTE DETAILS:\n"
+            + "".join(f"- {k} {v}\n" for k, v in rows)
+            + f"\nPlease review the quote in the portal, where you can accept or decline it.\n\n"
+            f"Portal: {portal_url}\n\n"
+            f"If you have any questions, reply to this email.\n\n"
+            f"— Tog & Dogs"
+        )
+        rows_html = "".join(
+            f"""
+                        <tr>
+                            <td style="padding: 6px 0; font-weight: bold; width: 130px;">{esc(k)}</td>
+                            <td style="padding: 6px 0;">{esc(v)}</td>
+                        </tr>""" for k, v in rows)
+        body_html = f"""
+        <html>
+        <body style="font-family: Arial, Helvetica, sans-serif; line-height: 1.6; color: #333; background-color: #f4f7f6; padding: 20px;">
+            <div style="max-width: 600px; margin: auto; border: 1px solid #e0e0e0; background-color: #ffffff; padding: 40px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.05);">
+                <div style="text-align: center; margin-bottom: 30px;">
+                    <h1 style="color: #2c3e50; margin: 0; font-size: 24px; font-weight: bold;">Your Quote Is Ready</h1>
+                    <div style="width: 50px; height: 4px; background: #27ae60; margin: 15px auto; border-radius: 2px;"></div>
+                </div>
+
+                <p>Hi <strong>{esc(client_name)}</strong>,</p>
+
+                <p>Your quote for <strong>{esc(pet_names)}</strong>'s <strong>{esc(service_label)}</strong> is ready.</p>
+
+                <div style="background-color: #f1f9f4; border-left: 4px solid #27ae60; padding: 20px; margin: 25px 0; border-radius: 0 8px 8px 0;">
+                    <p style="margin: 0 0 12px 0; font-weight: bold; color: #2c3e50;">Quote Details</p>
+                    <table style="width: 100%; border-collapse: collapse; font-size: 14px; color: #555;">{rows_html}
+                    </table>
+                </div>
+
+                <p>Please review the quote in the portal, where you can accept or decline it.</p>
+
+                <div style="text-align: center; margin: 35px 0;">
+                    <a href="{esc(portal_url)}" style="background-color: #27ae60; color: #ffffff; padding: 14px 30px; text-decoration: none; border-radius: 8px; font-weight: bold; display: inline-block;">Review Your Quote</a>
+                </div>
+
+                <p>If you have any questions, reply to this email.</p>
+
+                <hr style="border: 0; border-top: 1px solid #eee; margin: 30px 0;" />
+
+                <div style="text-align: center; color: #7f8c8d; font-size: 12px;">
+                    <p style="margin: 5px 0;">&copy; 2026 Tog & Dogs Pet Sitting</p>
+                </div>
+            </div>
+        </body>
+        </html>
+        """
+        return subject, body_text, body_html

@@ -8,6 +8,12 @@
 **/*.tfplan
 *.tfvars
 *.tfvars.json
+# Generated plan/apply output captures (Terraform source stays tracked)
+infra/**/*plan_out*.txt
+infra/**/*plan-output*.txt
+
+# Linked git worktrees under the primary checkout (docs/operations/workspace-and-environment-guide.md)
+/.worktrees/
 
 # Frontend
 dist/
