@@ -252,7 +252,8 @@ describe('AG-4B Web live screen integration for PR #114 rev 4 / PR #116 visit co
 
     fireEvent.click(within(row2).getByRole('button', { name: 'Open Booking' }));
     const execPanel = await screen.findByTestId('visit-execution-panel');
-    const cancelledVisitItem = within(execPanel).getByTestId('visit-row-job-mock-0001');
+    // The panel first renders "Loading visits…" while it reads the booking's visits; await the rows.
+    const cancelledVisitItem = await within(execPanel).findByTestId('visit-row-job-mock-0001');
     const selectedVisitItem = within(execPanel).getByTestId('visit-row-job-mock-0002');
     expect(cancelledVisitItem).toHaveTextContent('Cancelled');
     expect(within(cancelledVisitItem).queryByRole('button')).not.toBeInTheDocument();
