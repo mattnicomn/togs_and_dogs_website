@@ -79,7 +79,10 @@ def handle_notifications(workflow_type, current_status, new_status, request_item
             notify_event('STAFF_ASSIGNED', request_item)
             notify_event('VISIT_SCHEDULED', request_item)
         elif new_status == 'CANCELLED':
-            notify_event('VISIT_CANCELLED', request_item)
+            # N2: outside the booking transition the cancelled visits are not established,
+            # so the notice uses neutral wording without dates.
+            from common.notifications import cancellation_summary as csum
+            notify_event('VISIT_CANCELLED', dict(request_item, cancellation_summary=csum.unknown('REVIEW')))
 
     return result
 
@@ -434,7 +437,8 @@ def handler(event, context):
                 # one notice per recipient for this direct cancellation.
                 cancel_warnings = bt.direct_cancel_followups(
                     request_item, request_id, client_id, direct_cancellation_id,
-                    notify_event if workflow_type == WorkflowType.VISIT_BOOKING else None)
+                    notify_event if workflow_type == WorkflowType.VISIT_BOOKING else None,
+                    plan=tx_plan)
                 cancel_calendar_failed = any(w.get('type') == 'GOOGLE_CALENDAR' for w in cancel_warnings)
                 cancel_calendar_result = {
                     "status": "calendar_failed" if cancel_calendar_failed else "calendar_deleted",

@@ -476,5 +476,8 @@ def test_18p_notification_behavior(mock_get_item, mock_log, mock_cascade, mock_r
     res = handle_admin_decision(body, {"requestContext": {"authorizer": {"claims": {"custom:company_id": "tog_and_dogs"}}}})
     assert res["statusCode"] == 200
     
-    # Assert new modular notification was fired
-    mock_notify.assert_called_once_with('VISIT_CANCELLED', request_item)
+    # Assert new modular notification was fired. N2: a booking without linked visits and no
+    # completion is itself the cancelled schedule, so the notice names its date.
+    mock_notify.assert_called_once_with('VISIT_CANCELLED', dict(
+        request_item, cancellation_summary={'scope': 'FULL', 'source': 'REQUEST',
+                                            'cancelled_dates': ['2026-07-20'], 'completed_count': 0}))
