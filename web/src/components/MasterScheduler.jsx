@@ -1,18 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels.js';
+import { formatBookingWindow } from '../utils/bookingDisplay.js';
 import { REQUEST_STATUSES, SERVICE_TYPES } from '../generated/contracts.js';
 import '../Admin.css';
 
 const schedulerServiceOptions = Object.entries(SERVICE_TYPES.services).map(
   ([value, service]) => ({ value, label: service.labelLong })
 );
-
-const formatCanonicalTime = (value) => {
-  if (!value) return '';
-  const [hourValue, minute] = value.split(':');
-  const hour = Number(hourValue);
-  return `${hour % 12 || 12}:${minute} ${hour >= 12 ? 'PM' : 'AM'}`;
-};
 
 const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
   const [viewMode, setViewMode] = useState('DAY'); // DAY or WEEK
@@ -123,14 +117,7 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
   };
 
   const formatOccurrenceWindow = (job) => {
-    if (job.occurrence_schedule_mode === 'fixed') {
-      const service = SERVICE_TYPES.services[job.service_type];
-      if (service?.scheduleMode === 'fixed') {
-        return `${formatCanonicalTime(service.fixedStartTime)}–${formatCanonicalTime(service.fixedEndTime)} next morning`;
-      }
-    }
-    const windowId = job.occurrence_window || job.visit_window;
-    return SERVICE_TYPES.windows[windowId]?.label || windowId || '';
+    return formatBookingWindow(job, job, { fallback: '' });
   };
 
   const formatVisitEnd = (job) => {

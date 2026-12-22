@@ -1,15 +1,10 @@
+import { resolvePetNames, PetNameSource } from './bookingDisplay';
+
 /** Presentation only; backend validation remains authoritative. */
 export const canReviewBooking = (role: string | null | undefined) => role === 'owner' || role === 'admin';
 export const canOfferApproval = (status: string) => ['PENDING_REVIEW', 'MG_COMPLETED', 'READY_FOR_APPROVAL'].includes(status);
-export const bookingPetLabel = (request: { pet_name?: unknown; pet_names?: unknown }) => {
-  if (typeof request.pet_name === 'string' && request.pet_name.trim()) return request.pet_name.trim();
-  if (Array.isArray(request.pet_names)) {
-    const names = request.pet_names.filter((name): name is string => typeof name === 'string' && Boolean(name.trim())).map(name => name.trim());
-    if (names.length) return names.join(', ');
-  }
-  return 'this booking';
-};
-export const approvalConfirmation = (request: { pet_name?: unknown; pet_names?: unknown }) =>
+export const bookingPetLabel = (request: PetNameSource) => resolvePetNames(request) || 'this booking';
+export const approvalConfirmation = (request: PetNameSource) =>
   'Submit approval for ' + bookingPetLabel(request) + '? The server will check Meet & Greet and quote requirements. If approved, job creation, calendar updates and notifications may follow. Approval does not invite a client to the portal.';
 export const bookingNextStep = (status: string) => {
   if (['QUOTE_SENT', 'QUOTED'].includes(status)) return 'Quote sent: check the latest client response in web quote details. This booking status alone does not prove acceptance. Do not approve or assign until the applicable confirmation requirements are satisfied.';

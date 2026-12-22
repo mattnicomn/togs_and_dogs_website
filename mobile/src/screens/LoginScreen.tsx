@@ -15,6 +15,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../auth/useAuth';
 import { forgotPassword, confirmForgotPassword } from '../auth/cognito';
 import { COLORS } from '../theme/colors';
+import { formatAppVersionLabel } from '../utils/appVersion';
 
 // Converts raw Cognito error codes/messages into user-friendly copy
 const getFriendlyAuthError = (e: any): string => {
@@ -388,6 +389,7 @@ export const LoginScreen = () => {
 
           <View style={styles.footerContainer}>
             <Text style={styles.footerText}>Secure AWS Cognito Authentication</Text>
+            <Text style={styles.versionText} testID="app-version-label">{formatAppVersionLabel()}</Text>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -532,5 +534,11 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: COLORS.textMuted,
     fontWeight: '600',
+  },
+  versionText: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    fontWeight: '500',
+    marginTop: 6,
   },
 });

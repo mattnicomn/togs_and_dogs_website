@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   StyleSheet,
   View,
@@ -16,6 +16,9 @@ import { COLORS } from '../theme/colors';
 import { PetRequest } from '../types';
 import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { getWorkflowStatusPresentation } from '../utils/workflowStatus';
+import { useAppForeground } from '../hooks/useAppForeground';
+import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
+import { formatAppVersionLabel } from '../utils/appVersion';
 
 const formatDate = (dateStr: string) => {
   if (!dateStr) return '';
@@ -35,8 +38,13 @@ export const BookingsScreen = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
+  const focusedRef = useRef(false);
+  const logoutRef = useRef(logout);
+  logoutRef.current = logout;
 
   const fetchBookings = useCallback(async (showRefreshingIndicator = false) => {
+    const seq = ++fetchSeqRef.current;
     if (showRefreshingIndicator) {
       setIsRefreshing(true);
     } else {
@@ -46,6 +54,7 @@ export const BookingsScreen = () => {
 
     try {
       const data = await getClientRequests();
+      if (seq !== fetchSeqRef.current) return;
       const list: PetRequest[] = Array.isArray(data)
         ? data
         : (data as any).requests || [];
@@ -68,6 +77,7 @@ export const BookingsScreen = () => {
 
       setRequests(list);
     } catch (e: any) {
+      if (seq !== fetchSeqRef.current) return;
       const msg = e.message || '';
       if (
         msg.includes('session expired') ||
@@ -75,26 +85,42 @@ export const BookingsScreen = () => {
         msg.toLowerCase().includes('unauthorized')
       ) {
         setError('Your session expired. Please sign in again.');
-        await logout();
+        await logoutRef.current();
       } else {
         setError(msg || 'Failed to load your appointments. Please try again.');
       }
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
+      focusedRef.current = true;
       fetchBookings();
+      return () => {
+        focusedRef.current = false;
+        fetchSeqRef.current += 1;
+      };
     }, [fetchBookings])
   );
+
+  useAppForeground(() => {
+    if (focusedRef.current) {
+      void fetchBookings(true);
+    }
+  });
 
   const handleRefresh = () => fetchBookings(true);
 
   const renderItem = ({ item }: { item: PetRequest }) => {
     const { label: statusLabel, color: statusColor } = getWorkflowStatusPresentation(item.status);
+    const petDisplay = formatBookingPetDisplay(item);
+    const windowDisplay = formatBookingWindow(item);
+    const hasExplicitWindow = windowDisplay !== 'Schedule not specified';
     const dates = item.selected_dates?.length
       ? item.selected_dates.map(formatDate).join(', ')
       : 'Date TBD';
@@ -105,10 +131,10 @@ export const BookingsScreen = () => {
         activeOpacity={0.7}
         onPress={() => navigation.navigate('ClientRequestDetail', { requestId: item.request_id })}
         accessibilityRole="button"
-        accessibilityLabel={`View booking details for ${item.pet_name}, status ${statusLabel}`}
+        accessibilityLabel={`View booking details for ${petDisplay}, status ${statusLabel}`}
       >
         <View style={styles.cardHeader}>
-          <Text style={styles.petName}>🐾 {item.pet_name}</Text>
+          <Text style={styles.petName}>🐾 {petDisplay}</Text>
           <View style={[styles.statusBadge, { backgroundColor: statusColor + '22', borderColor: statusColor }]}>
             <Text style={[styles.statusText, { color: statusColor }]}>{statusLabel}</Text>
           </View>
@@ -122,6 +148,12 @@ export const BookingsScreen = () => {
           <Text style={styles.detailLabel}>Date(s):</Text>
           <Text style={styles.detailValue} numberOfLines={2}>{dates}</Text>
         </View>
+        {hasExplicitWindow ? (
+          <View style={styles.detailRow}>
+            <Text style={styles.detailLabel}>Window:</Text>
+            <Text style={styles.detailValue}>{windowDisplay}</Text>
+          </View>
+        ) : null}
         {item.worker_name || item.assigned_sitter ? (
           <View style={styles.detailRow}>
             <Text style={styles.detailLabel}>Sitter:</Text>
@@ -133,7 +165,7 @@ export const BookingsScreen = () => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <View style={styles.header}>
         <View style={styles.headerTitleRow}>
           <View>
@@ -211,6 +243,9 @@ export const BookingsScreen = () => {
       >
         <Text style={styles.logoutText}>Log Out</Text>
       </TouchableOpacity>
+      <Text style={styles.versionFooter} testID="app-version-label">
+        {formatAppVersionLabel()}
+      </Text>
     </SafeAreaView>
   );
 };
@@ -397,5 +432,12 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontWeight: '800',
     fontSize: 14,
+  },
+  versionFooter: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    marginBottom: 12,
+    fontWeight: '600',
   },
 });

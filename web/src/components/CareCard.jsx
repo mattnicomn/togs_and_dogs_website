@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import '../Portal.css';
 import { createPaymentSession, sendPaymentEmail } from '../api/client';
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels';
+import { formatBookingWindow, resolvePaymentBadge } from '../utils/bookingDisplay';
 import AdminQuoteEditor from './AdminQuoteEditor';
 import VisitExecutionPanel from './VisitExecutionPanel';
 import { EXECUTABLE_REQUEST_STATUSES } from '../utils/visitExecution';
@@ -197,24 +198,11 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
   };
 
 
-  const getPaymentStatusBadge = (status) => {
-    const normalizedStatus = (status || '').toLowerCase().trim();
-    switch (normalizedStatus) {
-      case 'paid':
-        return { label: 'Paid', className: 'status-chip--ready', style: { backgroundColor: '#10b981', color: '#fff' } };
-      case 'payment_link_sent':
-        return { label: 'Payment Link Sent', className: 'status-chip--primary', style: { backgroundColor: '#3b82f6', color: '#fff' } };
-      case 'payment_failed':
-        return { label: 'Payment Failed', className: 'status-chip--urgent', style: { backgroundColor: '#ef4444', color: '#fff' } };
-      case 'expired':
-        return { label: 'Expired', className: 'status-chip--expired', style: { backgroundColor: '#f59e0b', color: '#fff' } };
-      case 'refunded':
-        return { label: 'Refunded', className: 'status-chip--neutral', style: { backgroundColor: '#6b7280', color: '#fff' } };
-      case 'waived':
-        return { label: 'Waived', className: 'status-chip--neutral', style: { backgroundColor: '#6b7280', color: '#fff' } };
-      default:
-        return { label: 'Unpaid / Not Set', className: 'status-chip--pending', style: { backgroundColor: '#9ca3af', color: '#fff' } };
-    }
+  const getPaymentStatusBadge = (item) => {
+    const resolved = resolvePaymentBadge(
+      item && typeof item === 'object' ? item : { payment_status: item }
+    );
+    return resolved.cardBadge;
   };
 
   // Release 5A Hotfix 2: Comprehensive multi-pet normalization.
@@ -664,7 +652,18 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
                 <div className="field">
                   <label>Requested Window</label>
                   {/* Release 2: Display multi-select visit windows with backward compat */}
-                  <p>{(pet.visit_windows || [pet.visit_window || 'ANYTIME']).join(', ')}</p>
+                  <p>
+                    {formatBookingWindow(
+                      {
+                        service_type: pet._originItem?.service_type ?? pet.service_type,
+                        canonical_schedule_mode: pet._originItem?.canonical_schedule_mode ?? pet.canonical_schedule_mode,
+                        visit_windows: pet._originItem?.visit_windows ?? pet.visit_windows,
+                        visit_window: pet._originItem?.visit_window ?? pet.visit_window,
+                        timeframe: pet._originItem?.timeframe ?? pet.timeframe,
+                      },
+                      pet
+                    )}
+                  </p>
                 </div>
               </div>
             </section>
@@ -921,7 +920,7 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
                       <label className="micro-text">Stripe Payment Status</label>
                       <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                         {(() => {
-                          const statusDetails = getPaymentStatusBadge(pet._originItem?.payment_status);
+                          const statusDetails = getPaymentStatusBadge(pet._originItem || pet);
                           return (
                             <span className={`status-chip ${statusDetails.className}`} style={{ ...statusDetails.style, padding: '4px 12px', borderRadius: '12px', fontSize: '0.85rem', fontWeight: '700', width: 'fit-content' }}>
                               {statusDetails.label}

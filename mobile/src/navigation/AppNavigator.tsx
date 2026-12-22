@@ -1,7 +1,8 @@
 import React from 'react';
-import { StyleSheet, View, ActivityIndicator } from 'react-native';
+import { StyleSheet, View, ActivityIndicator, TouchableOpacity, Text, Platform } from 'react-native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../auth/useAuth';
 import { AuthNavigator } from './AuthNavigator';
 import { DashboardScreen } from '../screens/DashboardScreen';
@@ -14,25 +15,63 @@ import { ClientRequestDetailScreen } from '../screens/ClientRequestDetailScreen'
 import { IntakeScreen } from '../screens/IntakeScreen';
 import { COLORS } from '../theme/colors';
 import { AdminTabParamList, ClientStackParamList } from './types';
+import {
+  buildTabBarStyle,
+  DETAIL_SCREEN_BACK_TITLE,
+  safeNavigateBack,
+} from './navigationSafety';
 
 const AdminTab = createBottomTabNavigator<AdminTabParamList>();
-const Tab = createBottomTabNavigator();
+const StaffTab = createBottomTabNavigator();
+const ClientTab = createBottomTabNavigator();
+
+interface HeaderBackButtonProps {
+  onPress: () => void;
+  tintColor?: string;
+}
+
+const HeaderBackButton: React.FC<HeaderBackButtonProps> = ({ onPress, tintColor }) => (
+  <TouchableOpacity
+    onPress={onPress}
+    accessibilityRole="button"
+    accessibilityLabel="Go back"
+    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+    style={styles.headerBackButton}
+    activeOpacity={0.7}
+  >
+    <Text style={[styles.headerBackText, tintColor ? { color: tintColor } : null]}>
+      {Platform.OS === 'ios' ? '‹ Back' : '←'}
+    </Text>
+  </TouchableOpacity>
+);
+
+const buildDetailScreenOptions = (role: string | null | undefined) => ({ navigation }: any) => ({
+  headerShown: true,
+  title: 'Booking Details',
+  headerBackTitle: DETAIL_SCREEN_BACK_TITLE,
+  headerBackButtonDisplayMode: 'minimal' as const,
+  gestureEnabled: true,
+  headerStyle: { backgroundColor: COLORS.cardBg },
+  headerTintColor: COLORS.text,
+  headerTitleStyle: { fontWeight: '800' as const, fontSize: 16 },
+  headerLeft: ({ tintColor }: { tintColor?: string }) => (
+    <HeaderBackButton
+      tintColor={tintColor}
+      onPress={() => safeNavigateBack(navigation, role)}
+    />
+  ),
+});
 
 // Admin / Owner Tab Navigator
 const AdminTabs = () => {
+  const insets = useSafeAreaInsets();
   return (
     <AdminTab.Navigator
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: COLORS.primary,
         tabBarInactiveTintColor: COLORS.textMuted,
-        tabBarStyle: {
-          backgroundColor: COLORS.cardBg,
-          borderTopColor: COLORS.border,
-          height: 60,
-          paddingBottom: 8,
-          paddingTop: 8,
-        },
+        tabBarStyle: buildTabBarStyle(insets.bottom),
         tabBarLabelStyle: {
           fontSize: 12,
           fontWeight: '700',
@@ -75,26 +114,21 @@ const AdminTabs = () => {
 
 // Staff Tab Navigator
 const StaffTabs = () => {
+  const insets = useSafeAreaInsets();
   return (
-    <Tab.Navigator
+    <StaffTab.Navigator
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: COLORS.primary,
         tabBarInactiveTintColor: COLORS.textMuted,
-        tabBarStyle: {
-          backgroundColor: COLORS.cardBg,
-          borderTopColor: COLORS.border,
-          height: 60,
-          paddingBottom: 8,
-          paddingTop: 8,
-        },
+        tabBarStyle: buildTabBarStyle(insets.bottom),
         tabBarLabelStyle: {
           fontSize: 12,
           fontWeight: '700',
         },
       }}
     >
-      <Tab.Screen
+      <StaffTab.Screen
         name="Schedule"
         component={ScheduleScreen}
         options={{
@@ -104,32 +138,27 @@ const StaffTabs = () => {
           ),
         }}
       />
-    </Tab.Navigator>
+    </StaffTab.Navigator>
   );
 };
 
 // Client Tab Navigator
 const ClientTabs = () => {
+  const insets = useSafeAreaInsets();
   return (
-    <Tab.Navigator
+    <ClientTab.Navigator
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: COLORS.primary,
         tabBarInactiveTintColor: COLORS.textMuted,
-        tabBarStyle: {
-          backgroundColor: COLORS.cardBg,
-          borderTopColor: COLORS.border,
-          height: 60,
-          paddingBottom: 8,
-          paddingTop: 8,
-        },
+        tabBarStyle: buildTabBarStyle(insets.bottom),
         tabBarLabelStyle: {
           fontSize: 12,
           fontWeight: '700',
         },
       }}
     >
-      <Tab.Screen
+      <ClientTab.Screen
         name="Bookings"
         component={BookingsScreen}
         options={{
@@ -139,7 +168,7 @@ const ClientTabs = () => {
           ),
         }}
       />
-      <Tab.Screen
+      <ClientTab.Screen
         name="MyPets"
         component={MyPetsScreen}
         options={{
@@ -149,24 +178,22 @@ const ClientTabs = () => {
           ),
         }}
       />
-    </Tab.Navigator>
+    </ClientTab.Navigator>
   );
 };
 
 const AdminStack = createNativeStackNavigator();
-const AdminNavigator = () => (
+const AdminNavigator: React.FC<{ role: string | null | undefined }> = ({ role }) => (
   <AdminStack.Navigator screenOptions={{ headerShown: false }}>
-    <AdminStack.Screen name="AdminTabs" component={AdminTabs} />
-    <AdminStack.Screen 
-      name="RequestDetail" 
-      component={RequestDetailScreen} 
-      options={{ 
-        headerShown: true, 
-        title: 'Booking Details',
-        headerStyle: { backgroundColor: COLORS.cardBg },
-        headerTintColor: COLORS.text,
-        headerTitleStyle: { fontWeight: '800', fontSize: 16 }
-      }} 
+    <AdminStack.Screen
+      name="AdminTabs"
+      component={AdminTabs}
+      options={{ title: DETAIL_SCREEN_BACK_TITLE }}
+    />
+    <AdminStack.Screen
+      name="RequestDetail"
+      component={RequestDetailScreen}
+      options={buildDetailScreenOptions(role)}
     />
   </AdminStack.Navigator>
 );
@@ -174,17 +201,15 @@ const AdminNavigator = () => (
 const StaffStack = createNativeStackNavigator();
 const StaffNavigator = () => (
   <StaffStack.Navigator screenOptions={{ headerShown: false }}>
-    <StaffStack.Screen name="StaffTabs" component={StaffTabs} />
-    <StaffStack.Screen 
-      name="RequestDetail" 
-      component={RequestDetailScreen} 
-      options={{ 
-        headerShown: true, 
-        title: 'Booking Details',
-        headerStyle: { backgroundColor: COLORS.cardBg },
-        headerTintColor: COLORS.text,
-        headerTitleStyle: { fontWeight: '800', fontSize: 16 }
-      }} 
+    <StaffStack.Screen
+      name="StaffTabs"
+      component={StaffTabs}
+      options={{ title: DETAIL_SCREEN_BACK_TITLE }}
+    />
+    <StaffStack.Screen
+      name="RequestDetail"
+      component={RequestDetailScreen}
+      options={buildDetailScreenOptions('staff')}
     />
   </StaffStack.Navigator>
 );
@@ -192,7 +217,11 @@ const StaffNavigator = () => (
 const ClientStack = createNativeStackNavigator<ClientStackParamList>();
 const ClientNavigator = () => (
   <ClientStack.Navigator screenOptions={{ headerShown: false }}>
-    <ClientStack.Screen name="ClientTabs" component={ClientTabs} />
+    <ClientStack.Screen
+      name="ClientTabs"
+      component={ClientTabs}
+      options={{ title: DETAIL_SCREEN_BACK_TITLE }}
+    />
     <ClientStack.Screen
       name="IntakeScreen"
       component={IntakeScreen}
@@ -201,13 +230,7 @@ const ClientNavigator = () => (
     <ClientStack.Screen
       name="ClientRequestDetail"
       component={ClientRequestDetailScreen}
-      options={{
-        headerShown: true,
-        title: 'Booking Details',
-        headerStyle: { backgroundColor: COLORS.cardBg },
-        headerTintColor: COLORS.text,
-        headerTitleStyle: { fontWeight: '800', fontSize: 16 },
-      }}
+      options={buildDetailScreenOptions('client')}
     />
   </ClientStack.Navigator>
 );
@@ -230,7 +253,7 @@ export const AppNavigator = () => {
   switch (role) {
     case 'owner':
     case 'admin':
-      return <AdminNavigator />;
+      return <AdminNavigator role={role} />;
     case 'staff':
       return <StaffNavigator />;
     default:
@@ -244,5 +267,16 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.background,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  headerBackButton: {
+    paddingVertical: 6,
+    paddingRight: 12,
+    paddingLeft: 2,
+    justifyContent: 'center',
+  },
+  headerBackText: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: COLORS.text,
   },
 });
