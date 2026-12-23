@@ -5159,6 +5159,9 @@ const AdminDashboard = ({ expectedTenantSlug = null }) => {
               }}
               onAssign={(req) => setAssigningId(req.PK)}
               onSelectPet={handleSelectPet}
+              role={role}
+              userEmail={currentUser?.email || null}
+              refreshKey={visitContractRefreshKey}
             />
           ) : view === 'STAFF_MGMT' && ['owner', 'admin'].includes(role) ? (
             <div className="staff-management-container card" style={{ padding: '24px' }}>

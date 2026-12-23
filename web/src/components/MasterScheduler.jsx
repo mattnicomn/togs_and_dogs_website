@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from 'react';
+import * as apiClient from '../api/client';
+import { isVisitReadContractEnabled } from '../config/featureFlags';
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels.js';
 import { formatBookingWindow } from '../utils/bookingDisplay.js';
+import { bookingHasVisitInProgress, isVisitInProgress } from '../utils/schedulerVisitState.js';
+import { INDEX_STATUS, loadInProgressIndex, requestIdOf } from '../utils/schedulerInProgressIndex.js';
 import { REQUEST_STATUSES, SERVICE_TYPES } from '../generated/contracts.js';
 import '../Admin.css';
 
@@ -8,8 +12,45 @@ const schedulerServiceOptions = Object.entries(SERVICE_TYPES.services).map(
   ([value, service]) => ({ value, label: service.labelLong })
 );
 
-const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
+const DISABLED_INDEX = Object.freeze({ status: INDEX_STATUS.DISABLED, reason: null, byRequest: new Map() });
+const LOADING_INDEX = Object.freeze({ status: INDEX_STATUS.LOADING, reason: null, byRequest: new Map() });
+
+const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [], role = null, userEmail = null, refreshKey = null }) => {
   const [viewMode, setViewMode] = useState('DAY'); // DAY or WEEK
+
+  // #116 visit-level reads: in-progress visits on initial load and after every dashboard refresh
+  // (refreshKey), in one bounded set of queue reads. Off (no requests) unless the contract flag is on.
+  const contractEnabled = isVisitReadContractEnabled() && ['owner', 'admin', 'staff'].includes(role);
+  // One load per (role, viewer, refresh). A result only applies to the load it belongs to, so a
+  // stale or superseded read is never shown; until the current load finishes the state is LOADING.
+  const loadKey = contractEnabled ? JSON.stringify([role, userEmail, refreshKey]) : null;
+  const [loadedIndex, setLoadedIndex] = useState(null);
+  useEffect(() => {
+    if (!loadKey) return undefined;
+    let active = true;
+    loadInProgressIndex(apiClient, { role, email: userEmail }).then((result) => {
+      if (active) setLoadedIndex({ key: loadKey, result });
+    });
+    return () => {
+      active = false;
+    };
+  }, [loadKey, role, userEmail]);
+  const inProgressIndex = !loadKey
+    ? DISABLED_INDEX
+    : loadedIndex && loadedIndex.key === loadKey
+      ? loadedIndex.result
+      : LOADING_INDEX;
+  const usesContractIndex = inProgressIndex.status !== INDEX_STATUS.DISABLED;
+  const inProgressVisitsFor = (item) => {
+    if (usesContractIndex) {
+      return inProgressIndex.status === INDEX_STATUS.READY ? (inProgressIndex.byRequest.get(requestIdOf(item)) || []) : [];
+    }
+    const jobs = item?.job_completion_summary?.jobs;
+    if (Array.isArray(jobs)) return jobs.filter(isVisitInProgress);
+    return bookingHasVisitInProgress(item) ? [item] : [];
+  };
+  const inProgressUnavailable = filters => filters.status === 'IN_PROGRESS' && usesContractIndex
+    && inProgressIndex.status !== INDEX_STATUS.READY;
   const [isMobile, setIsMobile] = useState(window.innerWidth <= 480);
 
   useEffect(() => {
@@ -55,8 +96,32 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
   const today = new Date().toLocaleDateString('sv-SE'); // Swedish locale returns YYYY-MM-DD
   const startOfWeek = getStartOfWeek(new Date());
 
+  // In-progress visits whose booking is not in the loaded list (e.g. a later list page) are shown
+  // from the contract row itself, so every started visit appears without opening bookings.
+  const loadedRequestIds = new Set(items.map(requestIdOf).filter(Boolean));
+  const contractOnlyItems = filters.status === 'IN_PROGRESS' && inProgressIndex.status === INDEX_STATUS.READY
+    ? [...inProgressIndex.byRequest.entries()]
+        .filter(([rid]) => !loadedRequestIds.has(rid))
+        .map(([rid, visits]) => {
+          const v = visits[0];
+          return {
+            PK: `REQ#${rid}`,
+            SK: v.client_id ? `CLIENT#${v.client_id}` : undefined,
+            request_id: rid,
+            client_id: v.client_id || undefined,
+            client_name: v.client_name,
+            pet_name: v.pet_names,
+            service_type: v.service_type,
+            start_date: v.visit_date,
+            worker_id: v.staff?.worker_id || null,
+            status: 'ASSIGNED',
+            _fromVisitContract: true,
+          };
+        })
+    : [];
+
   // Advanced Filtering Logic
-  const filteredJobs = items.filter(i => {
+  const filteredJobs = (inProgressUnavailable(filters) ? [] : [...items, ...contractOnlyItems]).filter(i => {
     const status = (i.status || "").toUpperCase();
     const terminalStatuses = ['ARCHIVED', 'DELETED', 'COMPLETED', 'CANCELLED', 'DECLINED'];
     
@@ -65,7 +130,9 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
       (filters.staff === '__HAS_PREFERENCE__' ? !!i.preferred_sitter : i.worker_id === filters.staff);
     const statusMatch = filters.status === 'ALL' 
       ? !terminalStatuses.includes(status) // Exclude terminal from 'ALL Active'
-      : status === filters.status;         // Exact match for specific status selection
+      : filters.status === 'IN_PROGRESS'
+        ? inProgressVisitsFor(i).length > 0 // Execution state (ASSIGNED + recorded start, unfinished), never a stored status
+        : status === filters.status;       // Exact match for specific status selection
     const serviceMatch = filters.service === 'ALL' || i.service_type === filters.service;
     
     // Search Filter
@@ -75,6 +142,10 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
                         (i.client_name || "").toLowerCase().includes(searchTerm);
 
     if (!statusMatch || !staffMatch || !serviceMatch || !searchMatch) return false;
+
+    // A started, unfinished visit is current whatever the booking's first date (multi-day
+    // bookings, overdue visits), so the In Progress filter is not limited to the day/week window.
+    if (filters.status === 'IN_PROGRESS') return true;
     
     // Date Filtering (Day/Week View)
     const visitDate = i.start_date;
@@ -124,6 +195,31 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
     if (job.occurrence_schedule_mode !== 'fixed' || !job.end_time) return '';
     const endDate = job.occurrence_end_date || job.end_date;
     return `${endDate || ''}${endDate ? ' ' : ''}${job.end_time}`;
+  };
+
+  // Never present an unavailable or still-loading in-progress read as zero visits.
+  const inProgressLoading = inProgressUnavailable(filters) && inProgressIndex.status === INDEX_STATUS.LOADING;
+  const inProgressNotice = !inProgressUnavailable(filters) ? null : inProgressLoading ? (
+    <p className="micro-text" role="status" data-testid="scheduler-in-progress-loading">Loading in-progress visits…</p>
+  ) : (
+    <div role="alert" className="scheduler-in-progress-unavailable" data-testid="scheduler-in-progress-unavailable">
+      In-progress visits are unavailable right now ({inProgressIndex.reason || 'UNAVAILABLE'}). Nothing is listed rather than an incomplete list.
+    </div>
+  );
+  const countLabel = (n) => (!inProgressNotice ? n : inProgressLoading ? '…' : 'Unavailable');
+  const renderInProgressBadge = (job) => {
+    const n = inProgressVisitsFor(job).length;
+    if (!n) return null;
+    return (
+      <span className="status-chip scheduler-in-progress" data-testid={`scheduler-in-progress-${requestIdOf(job)}`}>
+        In progress · {n} visit{n === 1 ? '' : 's'}
+      </span>
+    );
+  };
+  // A contract-only row without a client id (staff view) cannot open a booking detail.
+  const selectJob = (job) => {
+    if (job._fromVisitContract && !job.client_id) return;
+    onSelectPet(job);
   };
 
   const pendingIntake = items.filter(i => ['PENDING_REVIEW', 'MEET_GREET_REQUIRED', 'PROFILE_CREATED', 'READY_FOR_APPROVAL'].includes(i.status));
@@ -202,9 +298,9 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
           <div className="scheduler-mobile-list">
             <div className="scheduler-mobile-list-header">
               <h3>{viewMode === 'DAY' ? "Today's" : "This Week's"} Visits</h3>
-              <span className="badge-light">{sortedJobs.length}</span>
+              <span className="badge-light">{countLabel(sortedJobs.length)}</span>
             </div>
-            {sortedJobs.length === 0 ? (
+            {inProgressNotice ? inProgressNotice : sortedJobs.length === 0 ? (
               <p className="scheduler-mobile-empty">No visits scheduled for the selected {viewMode === 'DAY' ? 'day' : 'week'}.</p>
             ) : (
               <div className="scheduler-mobile-visits">
@@ -213,12 +309,13 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
                     key={job.PK}
                     className={`scheduler-mobile-visit-card ${!job.worker_id ? 'urgent' : ''}`}
                     style={{ borderLeftColor: getWorkerColor(job.worker_id) }}
-                    onClick={() => onSelectPet(job)}
+                    onClick={() => selectJob(job)}
                     role="button"
                     tabIndex={0}
-                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onSelectPet(job); }}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectJob(job); }}
                   >
                     <div className="scheduler-mobile-visit-date">{job.start_date}</div>
+                    {renderInProgressBadge(job)}
                     <div className="scheduler-mobile-visit-time">{formatVisitTime(job)}</div>
                     {(job.occurrence_window || job.occurrence_schedule_mode === 'fixed') && (
                       <>
@@ -246,10 +343,10 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
           <div className="timeline-view card">
             <div className="card-header">
               <h3>{viewMode} Dispatcher Timeline</h3>
-              <span className="badge-light">{filteredJobs.length} Visits</span>
+              <span className="badge-light" data-testid="scheduler-visit-count">{countLabel(filteredJobs.length)} Visits</span>
             </div>
             <div className="timeline-container">
-              {filteredJobs.length === 0 ? (
+              {inProgressNotice ? inProgressNotice : filteredJobs.length === 0 ? (
                 <p className="empty-state">No matching visits found.</p>
               ) : (
                 filteredJobs.map(job => (
@@ -257,11 +354,13 @@ const MasterScheduler = ({ items, onReview, onSelectPet, staffList = [] }) => {
                     key={job.PK} 
                     className={`scheduled-visit ${!job.worker_id ? 'urgent' : ''}`} 
                     style={{ borderLeftColor: getWorkerColor(job.worker_id) }}
-                    onClick={() => onSelectPet(job)}
+                    onClick={() => selectJob(job)}
                     title="Click to view Care Card"
+                    data-testid={`scheduler-row-${requestIdOf(job) || job.PK}`}
                   >
                     <div className="visit-main">
                       <span className="visit-pet">{job.pet_name || job.client_name}</span>
+                      {renderInProgressBadge(job)}
                       <span className="visit-type">
                         {job.window_type
                           ? job.window_type
