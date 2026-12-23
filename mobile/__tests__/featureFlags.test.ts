@@ -5,10 +5,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   isExistingPetSelectionEnabled,
+  isVisitReadContractEnabled,
   resolveExistingPetSelectionEnabled,
+  resolveVisitReadContractEnabled,
 } from '../src/config/featureFlags';
 
 const FLAG = 'EXPO_PUBLIC_W1_EXISTING_PET_SELECTION';
+const VISIT_CONTRACT_FLAG = 'EXPO_PUBLIC_B3_VISIT_READ_CONTRACT';
 
 describe('resolveExistingPetSelectionEnabled', () => {
   test('absent or null is OFF', () => {
@@ -58,5 +61,38 @@ describe('isExistingPetSelectionEnabled', () => {
   test('no EAS build profile enables the flag', () => {
     const eas = fs.readFileSync(path.join(__dirname, '..', 'eas.json'), 'utf8');
     expect(eas).not.toContain(FLAG);
+  });
+});
+
+describe('EXPO_PUBLIC_B3_VISIT_READ_CONTRACT', () => {
+  const original = process.env[VISIT_CONTRACT_FLAG];
+
+  afterEach(() => {
+    if (original === undefined) {
+      delete process.env[VISIT_CONTRACT_FLAG];
+    } else {
+      process.env[VISIT_CONTRACT_FLAG] = original;
+    }
+  });
+
+  test('defaults strictly to OFF unless exact string "true"', () => {
+    delete process.env[VISIT_CONTRACT_FLAG];
+    expect(isVisitReadContractEnabled()).toBe(false);
+    ['false', '', ' ', 'TRUE', 'True', '1', 'yes', 'on'].forEach((val) => {
+      expect(resolveVisitReadContractEnabled(val)).toBe(false);
+    });
+    expect(resolveVisitReadContractEnabled(undefined)).toBe(false);
+    expect(resolveVisitReadContractEnabled(null)).toBe(false);
+    expect(resolveVisitReadContractEnabled('true')).toBe(true);
+
+    process.env[VISIT_CONTRACT_FLAG] = 'true';
+    expect(isVisitReadContractEnabled()).toBe(true);
+  });
+
+  test('uses a static literal reference for Expo SDK 54 inlining and is absent from eas.json', () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'config', 'featureFlags.ts'), 'utf8');
+    expect(source).toContain('process.env.EXPO_PUBLIC_B3_VISIT_READ_CONTRACT');
+    const eas = fs.readFileSync(path.join(__dirname, '..', 'eas.json'), 'utf8');
+    expect(eas).not.toContain(VISIT_CONTRACT_FLAG);
   });
 });

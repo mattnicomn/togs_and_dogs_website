@@ -125,6 +125,9 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   };
 
   const fetchOccurrence = async (actionJobId: string) => {
+    if (!request?.request_id || !request?.client_id) {
+      throw new Error('Authoritative booking lookup unavailable without client context.');
+    }
     const fresh = await getAdminRequest(request.request_id, request.client_id);
     const jobs = fresh.job_completion_summary?.jobs || [];
     const exact = jobs.find((job: any) => job.job_id === actionJobId);
@@ -717,7 +720,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const isMeetGreetPending = request.status === 'MEET_GREET_REQUIRED' || request.status === 'MG_SCHEDULED' || (isPending && requiresMeetGreetVerification);
   const isApproved = request.status === 'APPROVED';
   const childStatus = occurrence?.status || request.status;
-  const isAssigned = childStatus === 'ASSIGNED';
+  const isAssigned = childStatus === 'ASSIGNED' || childStatus === 'IN_PROGRESS';
   const actionResolution = resolveActionJobId(request, occurrence, jobId);
   const hasExactJob = Boolean(actionResolution.jobId);
   const canUseVisitDraft = (role === 'owner' || role === 'admin' || role === 'staff') && Boolean(draftOwnerScope);
@@ -726,13 +729,21 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const setVisitNotes = (value: string) => {
     if (selectedNoteKey) setVisitNoteDrafts(previous => ({ ...previous, [selectedNoteKey]: value }));
   };
-  const isStarted = Boolean(occurrence?.started_at);
+  const isStarted = Boolean(occurrence?.started_at) || childStatus === 'IN_PROGRESS';
+  const contractActions =
+    occurrence?.contractActions && typeof occurrence.contractActions === 'object'
+      ? occurrence.contractActions
+      : null;
   // B2: Start only when the server schedule allows it (server re-checks); Complete only
   // after a recorded Start. Legacy single-visit bookings follow the same rule.
   // A legacy single-visit request without a loaded occurrence has no schedule block;
   // fall back to the request status (no execution block = the server decides).
   const visitState = visitActionState(occurrence ? { ...occurrence, status: childStatus } : { status: request.status });
   const visitProgressState = visitProgress(occurrence ? { ...occurrence, status: childStatus } : null);
+  // AG-4B: a visit-contract action block (e.g. a pending booking cancellation) can also
+  // block a start; both the B2 rules and the contract must allow it.
+  const isContractStartBlocked = Boolean(contractActions && !contractActions.canStart && !isStarted);
+  const canStartVisit = !isStarted && visitState.canStart && !isContractStartBlocked;
   const canComplete = visitState.canComplete;
   // Backend RBAC is authoritative: Approve/Decline/Assign are owner/admin-only
   // sensitive transitions. Use an explicit owner/admin allowlist rather than
@@ -1420,7 +1431,17 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               </TouchableOpacity>
             )}
 
-            {isAssigned && canExecuteVisits && hasExactJob && !isStarted && visitState.canStart && (
+            {canExecuteVisits && isAssigned && hasExactJob && isContractStartBlocked && (
+              <View style={styles.footerNeutralContainer}>
+                <Text style={styles.footerNeutralText} testID="contract-start-blocked-notice">
+                  {contractActions?.startBlockedReason === 'VISIT_CANCELLATION_PENDING'
+                    ? 'Start is blocked while a booking cancellation request is awaiting review.'
+                    : 'This visit cannot be started right now.'}
+                </Text>
+              </View>
+            )}
+
+            {isAssigned && canExecuteVisits && hasExactJob && canStartVisit && (
               <TouchableOpacity style={styles.completeBtn} onPress={handleStart} disabled={isMutating || isRefreshing || !hasExactJob}>
                 <Text style={styles.completeBtnText}>Start Visit</Text>
               </TouchableOpacity>

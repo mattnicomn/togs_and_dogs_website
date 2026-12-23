@@ -17,6 +17,13 @@ import {
   acceptClientQuote,
   declineClientQuote,
 } from '../api/client';
+import * as apiClient from '../api/client';
+import { isVisitReadContractEnabled } from '../config/featureFlags';
+import { adaptClientBookingVisitsResponse } from '../utils/visitContractAdapter';
+import {
+  INCOMPATIBLE_VISIT_RESPONSE_MESSAGE,
+  isCompatibleClientVisitsPayload,
+} from '../utils/visitContractCompat';
 import { useAuth } from '../auth/useAuth';
 import { ConfirmationModal } from '../components/ConfirmationModal';
 import { useAppForeground } from '../hooks/useAppForeground';
@@ -109,6 +116,15 @@ const PAYMENT_STATUS_LABEL: Record<string, string> = {
   REFUNDED: 'Refunded',
 };
 
+const CLIENT_VISIT_OUTCOME_LABEL: Record<string, string> = {
+  COMPLETED: 'Completed',
+  CANCELLED: 'Cancelled',
+  IN_PROGRESS: 'In Progress',
+  SCHEDULED: 'Scheduled',
+  ASSIGNED: 'Scheduled',
+  NOT_STARTED: 'Scheduled',
+};
+
 type PendingAction = 'accept' | 'decline' | null;
 
 const isSessionError = (status: number | undefined, msg: string): boolean =>
@@ -121,6 +137,8 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
   const { logout } = useAuth();
 
   const [quote, setQuote] = useState<ClientQuote | null>(null);
+  const [clientVisits, setClientVisits] = useState<ReturnType<typeof adaptClientBookingVisitsResponse> | null>(null);
+  const [clientVisitsError, setClientVisitsError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [unavailable, setUnavailable] = useState(false);
@@ -186,6 +204,48 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
     }
   };
 
+  const performClientVisitsRead = async (token: number): Promise<void> => {
+    if (!isVisitReadContractEnabled()) {
+      if (isCurrentRead(token)) {
+        setClientVisits(null);
+        setClientVisitsError(null);
+      }
+      return;
+    }
+    const fetchVisits =
+      Object.prototype.hasOwnProperty.call(apiClient, 'getClientBookingVisits') &&
+      typeof apiClient.getClientBookingVisits === 'function'
+        ? apiClient.getClientBookingVisits
+        : null;
+    if (!fetchVisits) return;
+    try {
+      const payload = await fetchVisits(requestId);
+      if (!isCurrentRead(token)) return;
+      if (!isCompatibleClientVisitsPayload(payload)) {
+        setClientVisits(null);
+        setClientVisitsError(INCOMPATIBLE_VISIT_RESPONSE_MESSAGE);
+        return;
+      }
+      setClientVisits(adaptClientBookingVisitsResponse(payload));
+      setClientVisitsError(null);
+    } catch (e: any) {
+      if (!isCurrentRead(token)) return;
+      const msg = e?.message || '';
+      const status = e?.status;
+      if (isSessionError(status, msg)) {
+        await logout();
+        return;
+      }
+      if (status === 404) {
+        setClientVisits(null);
+        setClientVisitsError(null);
+        return;
+      }
+      setClientVisits(null);
+      setClientVisitsError(msg || 'Unable to load individual visit history right now.');
+    }
+  };
+
   const fetchQuote = useCallback(async () => {
     if (!requestId) {
       setIsLoading(false);
@@ -204,7 +264,7 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
     setActionMessage(null);
     setBookingReady(null);
     setBookingReadyReason(null);
-    await performQuoteRead(token);
+    await Promise.all([performQuoteRead(token), performClientVisitsRead(token)]);
     // Only the latest read may clear loading, so a stale read's completion cannot
     // dismiss a newer active read's spinner.
     if (isCurrentRead(token)) setIsLoading(false);
@@ -238,7 +298,11 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
    */
   const refetchAuthoritative = async (): Promise<ClientQuote | null> => {
     const token = beginAuthoritativeRead();
-    return performQuoteRead(token);
+    const [latestQuote] = await Promise.all([
+      performQuoteRead(token),
+      performClientVisitsRead(token),
+    ]);
+    return latestQuote;
   };
 
   const beginMutation = (action: PendingAction) => {
@@ -386,8 +450,97 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
     );
   }
 
+  const renderClientVisitHistorySection = () => {
+    if (!isVisitReadContractEnabled()) return null;
+    if (!clientVisits && !clientVisitsError) return null;
+
+    return (
+      <View style={styles.card} testID="mobile-client-visit-history">
+        <Text style={styles.sectionHeader} accessibilityRole="header">
+          Visit Schedule &amp; History
+        </Text>
+        {clientVisitsError ? (
+          <Text style={styles.errorText} accessibilityRole="alert">
+            {clientVisitsError}
+          </Text>
+        ) : clientVisits ? (
+          <View>
+            <View style={styles.statusLine}>
+              <Text
+                style={[
+                  styles.statusPill,
+                  clientVisits.summaryOutcome === 'ALL_COMPLETED'
+                    ? styles.statusPillSuccess
+                    : clientVisits.summaryOutcome === 'ALL_CANCELLED'
+                      ? styles.statusPillDanger
+                      : null,
+                ]}
+              >
+                {clientVisits.summaryLabel}
+              </Text>
+            </View>
+            {clientVisits.visits.length === 0 ? (
+              <Text style={styles.mutedSmall}>
+                Individual visit details are not yet scheduled for this booking.
+              </Text>
+            ) : (
+              clientVisits.visits.map((visit) => (
+                <View
+                  key={`${visit.visit_number}-${visit.visit_date}`}
+                  style={styles.notesBlock}
+                  testID={`client-visit-item-${visit.visit_number}`}
+                >
+                  <View style={styles.row}>
+                    <Text style={styles.rowLabel}>
+                      {`Visit ${visit.visit_number}: ${formatDate(visit.visit_date)}`}
+                    </Text>
+                    <Text style={styles.rowValue}>
+                      {CLIENT_VISIT_OUTCOME_LABEL[visit.outcome] || 'Status unavailable'}
+                    </Text>
+                  </View>
+                  <Text style={styles.mutedSmall}>
+                    {`${visit.window.label} · ${getServiceTypeLabel(visit.service_type)}`}
+                    {visit.staff_first_name ? ` · Sitter: ${visit.staff_first_name}` : ''}
+                    {visit.completed_at_display ? ` · Completed ${visit.completed_at_display}` : ''}
+                  </Text>
+                </View>
+              ))
+            )}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
   // ---- Unavailable (no client-visible quote) ----
   if (unavailable || !quote) {
+    if (isVisitReadContractEnabled() && (clientVisits || clientVisitsError)) {
+      return (
+        <SafeAreaView style={styles.container} edges={['bottom', 'left', 'right']}>
+          <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+            {clientVisits ? (
+              <View style={styles.card}>
+                <Text style={styles.sectionHeader} accessibilityRole="header">Booking Details</Text>
+                {clientVisits.service_type ? (
+                  <View style={styles.row}>
+                    <Text style={styles.rowLabel}>Service</Text>
+                    <Text style={styles.rowValue}>{getServiceTypeLabel(clientVisits.service_type)}</Text>
+                  </View>
+                ) : null}
+                {clientVisits.pet_names ? (
+                  <View style={styles.row}>
+                    <Text style={styles.rowLabel}>Pets</Text>
+                    <Text style={styles.rowValue}>{clientVisits.pet_names}</Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+            {renderClientVisitHistorySection()}
+            {actionMessage ? <Text style={styles.actionMessage}>{actionMessage}</Text> : null}
+          </ScrollView>
+        </SafeAreaView>
+      );
+    }
     return (
       <SafeAreaView style={styles.centerContainer} edges={['bottom', 'left', 'right']}>
         <Text style={styles.emptyIcon}>🐾</Text>
@@ -565,6 +718,9 @@ export const ClientRequestDetailScreen = ({ route }: any) => {
 
         {/* Read-only quote section */}
         {renderQuoteSection()}
+
+        {/* AG-4B: Client-safe per-visit schedule & history (gated by EXPO_PUBLIC_B3_VISIT_READ_CONTRACT) */}
+        {renderClientVisitHistorySection()}
 
         {/* Action-level message (reconciliation / permission / result) */}
         {actionMessage ? (

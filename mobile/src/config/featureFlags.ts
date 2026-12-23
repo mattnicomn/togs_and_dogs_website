@@ -23,3 +23,21 @@ export const resolveExistingPetSelectionEnabled = (value: string | undefined | n
 
 export const isExistingPetSelectionEnabled = (): boolean =>
   resolveExistingPetSelectionEnabled(process.env.EXPO_PUBLIC_W1_EXISTING_PET_SELECTION);
+
+/**
+ * EXPO_PUBLIC_B3_VISIT_READ_CONTRACT — AG-4B release-compatibility gate for
+ * PR #114 (rev 4) / PR #116 visit-level read endpoints:
+ *   GET /admin/requests?view=visits&queue=...
+ *   GET /admin/requests?view=visit_counts
+ *   GET /admin/requests?view=cancellation_requests
+ *   GET /admin/requests?view=visits&scope=...
+ *   GET /client/requests?view=visits&request_id=...
+ *
+ * Defaults strictly to OFF (false) in all builds unless explicitly set to "true"
+ * after the backend release is deployed, so zero requests are sent to undeployed views.
+ */
+export const resolveVisitReadContractEnabled = (value: string | undefined | null): boolean =>
+  value === 'true';
+
+export const isVisitReadContractEnabled = (): boolean =>
+  resolveVisitReadContractEnabled(process.env.EXPO_PUBLIC_B3_VISIT_READ_CONTRACT);

@@ -17,7 +17,7 @@ export type RequestListFilter = typeof REQUEST_LIST_FILTERS[keyof typeof REQUEST
 export type AdminTabParamList = {
   Dashboard: undefined;
   Requests: { initialFilter?: RequestListFilter } | undefined;
-  Schedule: undefined;
+  Schedule: { initialQueue?: string } | undefined;
 };
 
 /**

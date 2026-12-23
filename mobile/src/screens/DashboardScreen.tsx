@@ -4,6 +4,13 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { ContentContainer } from '../components/ContentContainer';
 import { useAuth } from '../auth/useAuth';
 import { getAdminRequests } from '../api/client';
+import * as apiClient from '../api/client';
+import { isVisitReadContractEnabled } from '../config/featureFlags';
+import { adaptAdminVisitCountsResponse } from '../utils/visitContractAdapter';
+import {
+  INCOMPATIBLE_VISIT_RESPONSE_MESSAGE,
+  isCompatibleVisitCountsPayload,
+} from '../utils/visitContractCompat';
 import { useAppForeground } from '../hooks/useAppForeground';
 import { formatAppVersionLabel } from '../utils/appVersion';
 import { COLORS } from '../theme/colors';
@@ -24,6 +31,8 @@ export const DashboardScreen = () => {
     todayVisits: number;
     weekVisits: number;
   } | null>(null);
+  const [contractCounts, setContractCounts] = useState<ReturnType<typeof adaptAdminVisitCountsResponse> | null>(null);
+  const [contractCountsError, setContractCountsError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const fetchSeqRef = useRef(0);
   const focusedRef = useRef(false);
@@ -80,6 +89,34 @@ export const DashboardScreen = () => {
         todayVisits,
         weekVisits
       });
+
+      if (isVisitReadContractEnabled()) {
+        const fetchCounts =
+          Object.prototype.hasOwnProperty.call(apiClient, 'getAdminVisitCounts') &&
+          typeof apiClient.getAdminVisitCounts === 'function'
+            ? apiClient.getAdminVisitCounts
+            : null;
+        if (fetchCounts) {
+          try {
+            const rawCounts = await fetchCounts();
+            if (seq !== fetchSeqRef.current) return;
+            if (!isCompatibleVisitCountsPayload(rawCounts)) {
+              setContractCounts(null);
+              setContractCountsError(INCOMPATIBLE_VISIT_RESPONSE_MESSAGE);
+            } else {
+              setContractCounts(adaptAdminVisitCountsResponse(rawCounts));
+              setContractCountsError(null);
+            }
+          } catch (countErr: any) {
+            if (seq !== fetchSeqRef.current) return;
+            setContractCounts(null);
+            setContractCountsError(countErr?.message || 'Unable to load visit queue counts.');
+          }
+        }
+      } else {
+        setContractCounts(null);
+        setContractCountsError(null);
+      }
     } catch (e: any) {
       if (seq !== fetchSeqRef.current) return;
       console.warn('Failed to retrieve dashboard stats', e);
@@ -215,6 +252,50 @@ export const DashboardScreen = () => {
             <Text style={styles.statSubText}>Next 7 days visits</Text>
           </TouchableOpacity>
         </View>
+
+        {isVisitReadContractEnabled() && (contractCounts || contractCountsError) && (
+          <View style={styles.card} testID="mobile-visit-contract-counts">
+            <Text style={styles.cardHeader}>Visit-Level Operational Queues</Text>
+            {contractCountsError ? (
+              <Text style={{ color: COLORS.danger, fontSize: 13, fontWeight: '600' }} accessibilityRole="alert">
+                {contractCountsError}
+              </Text>
+            ) : contractCounts ? (
+              <View style={{ gap: 8 }}>
+                {([
+                  ['Assigned Visits', contractCounts.counts.assigned, 'assigned'],
+                  ['In Progress', contractCounts.counts.in_progress, 'in_progress'],
+                  ['Overdue Unfinished', contractCounts.counts.overdue_in_progress, 'overdue_in_progress'],
+                  ['Unassigned Visits', contractCounts.counts.unassigned, 'unassigned'],
+                  ['Completed Visits', contractCounts.counts.completed, 'completed'],
+                  ['Cancelled Visits', contractCounts.counts.cancelled, 'cancelled'],
+                  ['Cancellation Requests', contractCounts.counts.cancellation_requests, 'cancellation_requests'],
+                  ['Affected Pending Visits', contractCounts.counts.cancellation_pending_visits, 'cancellation_pending'],
+                ] as const).map(([label, entry, targetQueue]) => (
+                  <TouchableOpacity
+                    key={label}
+                    style={styles.row}
+                    onPress={() => navigation.navigate('Schedule', { initialQueue: targetQueue })}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${label}: ${entry.displayCount !== null ? entry.displayCount : 'Unavailable'}`}
+                  >
+                    <Text style={styles.label}>{label}</Text>
+                    <Text
+                      style={[
+                        styles.value,
+                        targetQueue === 'overdue_in_progress' && ((entry.count ?? 0) > 0 || entry.isUnknown)
+                          ? { color: COLORS.danger, fontWeight: '800' }
+                          : null,
+                      ]}
+                    >
+                      {entry.displayCount !== null ? entry.displayCount : 'Unavailable'}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        )}
 
         <View style={styles.card}>
           <Text style={styles.cardHeader}>User Identity Details</Text>
