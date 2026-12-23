@@ -3437,8 +3437,29 @@ def handler(event, context):
                 print(f"DATABASE ERROR: Failed to send quote for request {request_id}: {db_err}")
                 return error(500, "Database update failed", event)
 
+            # N-C: only after the send is persisted, one QUOTE_SENT email to this booking's
+            # customer per quote revision (per-recipient claim: tenant, booking, revision,
+            # recipient). A repeat send of the same revision is not re-emailed; a failed attempt
+            # stays retryable by sending again; a notification failure never undoes the quote.
+            quote_notice = "NOT_SENT"
+            try:
+                notice_record = dict(request_item)
+                notice_record.update(send_fields)
+                notice_record['status'] = 'QUOTE_SENT'
+                notice_record['request_id'] = request_id
+                notice_res = notify_event('QUOTE_SENT', notice_record)
+                notice_msg = str((notice_res or {}).get('message') or '') if isinstance(notice_res, dict) else ''
+                if isinstance(notice_res, dict) and notice_res.get('success') is True:
+                    if notice_msg == "Email sent.":
+                        quote_notice = "SENT"
+                    elif notice_msg.startswith("Skipped"):
+                        quote_notice = "ALREADY_SENT"
+            except Exception as notice_err:
+                print(f"WARNING: [QuoteSend] notification failed for REQ#{request_id}: {type(notice_err).__name__}")
+
             return success({
                 "message": "Quote sent",
+                "notification_status": quote_notice,
                 "request_id": request_id,
                 "quote_status": send_fields['quote_status'],
                 "quote_revision": send_fields['quote_revision'],
@@ -4092,6 +4113,28 @@ def handler(event, context):
                     if is_request and action == 'CANCELLED' and prev_status == 'CANCELLED':
                         _bulk_repeat_cancel()
                         continue
+                    # N3: one visit cancelled on its own carries a stable cancellation-operation id
+                    # (common.visit_cancellation); its notice is keyed by visit + operation.
+                    from common import visit_cancellation as vc
+                    is_visit_cancel = actual_pk.startswith('JOB#') and action == 'CANCELLED'
+
+                    def _visit_repeat(record, op_id):
+                        # A retry or concurrent duplicate: no write, no audit. An identified operation
+                        # re-checks its claim-keyed notice (only undelivered recipients are sent).
+                        if op_id:
+                            rec = vc.notice_record(record, actual_pk, op_id)
+                            if rec is not None:
+                                notify_event('VISIT_CANCELLED', rec)
+                        results["skipped"] += 1
+                        results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                    "reason": ("Already cancelled; follow-ups re-checked." if op_id
+                                                               else "Already cancelled."),
+                                                    "code": "ALREADY_CANCELLED"})
+
+                    if is_visit_cancel and prev_status == 'CANCELLED':
+                        _visit_repeat(current_item, current_item.get('visit_cancellation_id'))
+                        continue
+                    visit_op_id = None
                     if is_request and action == 'APPROVED' and prev_status == 'APPROVED':
                         # A repeated Back to Approved / Approve must not run the default visit cascade
                         # again (it would reset in-progress visits and resurrect cancelled ones) or
@@ -4197,6 +4240,26 @@ def handler(event, context):
                     elif transition:
                         db_success = True   # committed by the booking transition above
                         effective_new_status = new_status
+                    elif is_visit_cancel:
+                        outcome, committed_visit, visit_op_id = vc.cancel_single_visit(
+                            _table, current_item, actual_pk, actual_sk, user_email, now_iso,
+                            {"action": f"ADMIN_{action}", "timestamp": now_iso})
+                        if outcome in (vc.OUTCOME_REPEAT, vc.OUTCOME_REPEAT_LEGACY):
+                            _visit_repeat(committed_visit, visit_op_id)     # lost a race to the same cancellation
+                            continue
+                        if outcome in vc.REFUSED_OUTCOMES:
+                            # Completed / in progress (or unreadable status): nothing written, the
+                            # calendar event is kept and no notice is sent.
+                            results["skipped"] += 1
+                            results["failures"].append({"record": f"{actual_pk}/{actual_sk}",
+                                                        "reason": vc.REFUSAL_MESSAGES[outcome],
+                                                        "code": outcome})
+                            print(f"REJECTED: [AdminBulk] visit cancel refused for {actual_pk}: {outcome}")
+                            continue
+                        db_success = outcome == vc.OUTCOME_CANCELLED
+                        if db_success:
+                            current_item = committed_visit
+                        effective_new_status = new_status
                     else:
                         extra_attrs = {}
                         if action == 'DELETE':
@@ -4241,7 +4304,8 @@ def handler(event, context):
                                 # decision's rules and one notice per recipient for this direct
                                 # cancellation.
                                 follow = bt.direct_cancel_followups(current_item, tx_request_id, tx_client_id,
-                                                                    direct_cancellation_id, notify_event)
+                                                                    direct_cancellation_id, notify_event,
+                                                                    plan=tx_plan)
                                 if follow:
                                     results['failures'].append({'record': f'{actual_pk}/{actual_sk}',
                                                                 'reason': 'Cancelled; some follow-ups did not complete.',
@@ -4290,7 +4354,17 @@ def handler(event, context):
                                 and current_item.get('workflow_type') == 'CUSTOMER_INTAKE'):
                             notify_event('CUSTOMER_APPROVED', current_item)
                         elif effective_new_status == 'CANCELLED' and transition != bt.CANCEL:
-                            notify_event('VISIT_CANCELLED', current_item)
+                            # N2: a single visit cancelled on its own names only that visit; any
+                            # other record kind gets neutral wording without dates.
+                            from common.notifications import cancellation_summary as csum
+                            visit_notice = (vc.notice_record(current_item, actual_pk, visit_op_id, prev_status)
+                                            if is_visit_cancel and visit_op_id else None)
+                            if visit_notice is not None:
+                                notify_event('VISIT_CANCELLED', visit_notice)
+                            else:
+                                cancel_summary = (csum.for_single_visit(current_item, prev_status)
+                                                  if actual_pk.startswith('JOB#') else csum.unknown('VISIT'))
+                                notify_event('VISIT_CANCELLED', dict(current_item, cancellation_summary=cancel_summary))
                         
                         # Cascade REQ → JOB for admin actions.
                         if (actual_pk.startswith('REQ#') and not transition

@@ -64,7 +64,7 @@ This is the **canonical** rule for integrating any branch into a protected branc
 
 ### Required MERGE AUTHORIZATION fields
 
-Matthew relays this block into the session. The agent refuses to merge if any field is missing or ambiguous.
+Matthew relays this block into the session, or approves an equivalent authorization manifest (next subsection). The agent refuses to merge if any field is missing or ambiguous.
 
 ```
 MERGE AUTHORIZATION
@@ -78,6 +78,14 @@ restrictions:        integration only; NOT deployment / terraform / stripe / ten
 authorized_by:       Matthew
 authorized_at:       <timestamp>
 ```
+
+### Alternative delivery: approved authorization manifest
+
+Instead of relaying the block above, Matthew may approve an immutable **authorization manifest** that Kiro prepared and presented, with an explicit message naming the manifest identifier and digest (`APPROVE MANIFEST <manifest_id> <first 12+ hex of its SHA-256>`). Kiro then records the receipt time, the verbatim approval message, the manifest identifier and the digest. A manifest may cover an ordered batch of source-only merges, each with a pinned head SHA, expected trees and an exact file scope. The full procedure (fields, digest, valid and invalid approvals, batch execution, invalidation, records) is in [`merge-authorization-manifest.md`](merge-authorization-manifest.md). An approved manifest carries exactly the same limits as a MERGE AUTHORIZATION block:
+- it is integration-only;
+- it never authorizes a protected operation;
+- the checklist below still applies to every step;
+- any drift voids the affected and dependent steps.
 
 ### Pre-merge verification checklist (all must pass; any failure = hard STOP)
 
