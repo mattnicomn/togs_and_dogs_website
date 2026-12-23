@@ -1,7 +1,11 @@
 import { useMemo, useState } from 'react';
 import { updateAdminRequestQuote, sendAdminRequestQuote } from '../api/client';
 import { parseDollarsToCents, centsToDollars } from '../utils/quoteMoney';
-import { formatPaymentRequirementLabel } from '../utils/bookingDisplay';
+import {
+  evaluateWebQuoteStage,
+  formatBusinessTimestamp,
+  formatPaymentRequirementLabel,
+} from '../utils/bookingDisplay';
 
 /**
  * W2B/W2C — Canonical owner/admin quote editor (OPS-3A).
@@ -51,9 +55,7 @@ function hasNoCanonicalQuote(request) {
 
 function formatTimestamp(ts) {
   if (!ts) return null;
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return String(ts);
-  return d.toLocaleString();
+  return formatBusinessTimestamp(ts) || String(ts);
 }
 
 /**
@@ -84,7 +86,24 @@ export default function AdminQuoteEditor({ request, userRole, onQuoteUpdated }) 
     internal_pricing_notes: request?.internal_pricing_notes || '',
   }), [request]);
 
+  const canonicalFingerprint = JSON.stringify([
+    requestId ?? null,
+    status,
+    revision,
+    request?.quote_amount_cents ?? null,
+    request?.currency ?? null,
+    request?.deposit_amount_cents ?? null,
+    request?.payment_requirement ?? null,
+    request?.quote_notes_client ?? null,
+    request?.quote_notes_internal ?? null,
+    request?.internal_pricing_notes ?? null,
+  ]);
+  const [syncedFingerprint, setSyncedFingerprint] = useState(canonicalFingerprint);
   const [form, setForm] = useState(initial);
+  if (syncedFingerprint !== canonicalFingerprint) {
+    setSyncedFingerprint(canonicalFingerprint);
+    setForm(initial);
+  }
   const [fieldError, setFieldError] = useState('');
   const [saveError, setSaveError] = useState('');
   const [saveWarning, setSaveWarning] = useState('');
@@ -391,10 +410,16 @@ export default function AdminQuoteEditor({ request, userRole, onQuoteUpdated }) 
   // --- Render ------------------------------------------------------------------
 
   const statusLabel = status || 'No quote yet';
+  const quoteStage = evaluateWebQuoteStage(request);
 
   const Metadata = (
-    <div className="aqe-metadata" style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', fontSize: '0.85rem', color: 'var(--text-muted, #6c757d)', marginBottom: '12px' }}>
+    <div className="aqe-metadata" style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'center', fontSize: '0.85rem', color: 'var(--text-muted, #6c757d)', marginBottom: '12px' }}>
       <span data-testid="aqe-status"><strong>Status:</strong> {statusLabel}</span>
+      {quoteStage.label && (
+        <span className={quoteStage.chipClass || 'status-chip'} data-testid="aqe-stage-badge" style={{ padding: '2px 8px', fontSize: '0.72rem', minWidth: 'auto' }}>
+          {quoteStage.label}
+        </span>
+      )}
       {revision != null && <span data-testid="aqe-revision"><strong>Revision:</strong> {revision}</span>}
       {request?.quote_sent_at && <span><strong>Sent:</strong> {formatTimestamp(request.quote_sent_at)}</span>}
       {request?.quote_accepted_at && <span><strong>Accepted:</strong> {formatTimestamp(request.quote_accepted_at)}</span>}

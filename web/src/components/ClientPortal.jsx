@@ -9,7 +9,12 @@ import ClientQuotePanel from './ClientQuotePanel';
 const QUOTE_VISIBLE_STATUSES = ['QUOTE_SENT', 'QUOTED'];
 const LOAD_FAILED_MESSAGE = "We couldn't load your bookings. Please check your connection and try again.";
 import { getKnownServiceTypeLabel } from '../utils/serviceLabels.js';
-import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay.js';
+import {
+  formatBookingPetDisplay,
+  formatBookingWindow,
+  formatBusinessTimestamp,
+  resolveBusinessTimeZone,
+} from '../utils/bookingDisplay.js';
 import { REQUEST_STATUSES } from '../generated/contracts.js';
 import { deriveTenantPresentation, NEUTRAL_PLATFORM_PRESENTATION } from '../utils/tenantPresentation';
 import '../Portal.css';
@@ -30,11 +35,16 @@ const formatDate = (dateObj, includeYear = false) => {
 // D-1: the denial date shown with the cancellation-denied notice. The API only sends
 // `cancellation_denied_at` as a normalized UTC ISO timestamp; anything missing or
 // unparseable is omitted rather than shown (the notice itself still renders).
-const formatDenialDate = (value) => {
+const formatDenialDate = (value, timeZone) => {
   if (typeof value !== 'string' || !value) return null;
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return null;
-  return formatDate(parsed, true);
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: resolveBusinessTimeZone(timeZone),
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(parsed);
 };
 
 const getVisitWindowLabel = (req) => formatBookingWindow(req);
@@ -144,8 +154,18 @@ const ClientPortal = () => {
   const [error, setError] = useState(null);
   // R2: a failed load is its own state, never shown as "No bookings yet".
   const [loadFailed, setLoadFailed] = useState(false);
+  const [cancelDialogTarget, setCancelDialogTarget] = useState(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [isSubmittingCancel, setIsSubmittingCancel] = useState(false);
+  const [cancelDialogError, setCancelDialogError] = useState(null);
+  const [cancelAcknowledgement, setCancelAcknowledgement] = useState(null);
 
   const tenantPresentation = deriveTenantPresentation(tenantInfo);
+  const businessTeamLabel =
+    tenantPresentation?.business_name ||
+    tenantPresentation?.team_label ||
+    NEUTRAL_PLATFORM_PRESENTATION.team_label;
+  const businessTimeZone = resolveBusinessTimeZone(tenantInfo);
 
   const fetchMyBookings = async (activeSession, role) => {
     if (!activeSession) return;
@@ -201,31 +221,76 @@ const ClientPortal = () => {
     checkSession();
   }, []);
 
-  const handleCancelRequest = async (req) => {
-    const { reqId, clientId } = resolveIds(req);
-    const serviceDate = parseDate(req.start_date);
-    const now = new Date();
-    const hoursDiff = (serviceDate - now) / (1000 * 60 * 60);
+  const isWithinTwentyFourHours = (req) => {
+    const earliestDate = Array.isArray(req?.selected_dates) && req.selected_dates.length > 0
+      ? [...req.selected_dates].sort()[0]
+      : req?.start_date;
+    if (!earliestDate) return false;
+    const serviceDate = parseDate(earliestDate);
+    const hoursDiff = (serviceDate - new Date()) / (1000 * 60 * 60);
+    return hoursDiff < 24 && hoursDiff > 0;
+  };
 
-    let confirmMsg = "Are you sure you want to request a cancellation for this visit?";
-    if (hoursDiff < 24 && hoursDiff > 0) {
-      confirmMsg = "⚠️ WARNING: This visit is scheduled within 24 hours. Cancellations this close to the service may be subject to a fee. Do you still wish to submit the request?";
+  const openCancelDialog = (req) => {
+    setCancelDialogTarget(req);
+    setCancelReason('');
+    setCancelDialogError(null);
+  };
+
+  const closeCancelDialog = () => {
+    if (isSubmittingCancel) return;
+    setCancelDialogTarget(null);
+    setCancelReason('');
+    setCancelDialogError(null);
+  };
+
+  useEffect(() => {
+    if (!cancelDialogTarget) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape' && !isSubmittingCancel) {
+        setCancelDialogTarget(null);
+        setCancelReason('');
+        setCancelDialogError(null);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [cancelDialogTarget, isSubmittingCancel]);
+
+  const submitCancelRequest = async (event) => {
+    if (event && event.preventDefault) event.preventDefault();
+    if (!cancelDialogTarget || isSubmittingCancel) return;
+    const { reqId, clientId } = resolveIds(cancelDialogTarget);
+    if (!reqId || !clientId) {
+      setCancelDialogError('We could not identify this booking. Please refresh and try again.');
+      return;
     }
 
-    if (!window.confirm(confirmMsg)) return;
+    const petLabel = formatBookingPetDisplay(cancelDialogTarget, 'your pet');
+    const serviceLabel =
+      getKnownServiceTypeLabel(cancelDialogTarget.service_type) ??
+      (cancelDialogTarget.service_type?.replace(/_/g, ' ') || 'Pet Care Visit');
+    const datesLabel = formatVisitDates(cancelDialogTarget);
+    const hasCompletedVisits = Number(cancelDialogTarget.completed_count || 0) > 0;
 
-    const reason = prompt("Please provide a reason for the cancellation:", "");
-    if (reason === null) return;
-
+    setIsSubmittingCancel(true);
+    setCancelDialogError(null);
     try {
-      setLoading(true);
-      await requestCancellation(reqId, clientId, reason);
-      alert("Cancellation request submitted. Ryan will review and confirm shortly.");
-      fetchMyBookings(session);
+      await requestCancellation(reqId, clientId, cancelReason);
+      setCancelDialogTarget(null);
+      setCancelReason('');
+      setCancelAcknowledgement({
+        petLabel,
+        serviceLabel,
+        datesLabel,
+        hasCompletedVisits,
+        submittedAtDisplay: formatBusinessTimestamp(new Date().toISOString(), businessTimeZone),
+      });
+      await fetchMyBookings(session);
     } catch (err) {
-      alert("Failed to submit request: " + err.message);
+      setCancelDialogError(err?.message || 'Unable to submit cancellation request. Please try again.');
     } finally {
-      setLoading(false);
+      setIsSubmittingCancel(false);
     }
   };
 
@@ -242,8 +307,8 @@ const ClientPortal = () => {
     const mapping = {
       'PENDING_REVIEW': { label: statusMap.PENDING_REVIEW?.label || 'Pending Review', msg: 'Your request is being reviewed.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
       'NEEDS_REVIEW': { label: statusMap.PENDING_REVIEW?.label || 'Pending Review', msg: 'Your request is being reviewed.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
-      'MEET_GREET_REQUIRED': { label: statusMap.MEET_GREET_REQUIRED?.label || 'Meet & Greet Required', msg: 'Ryan will follow up to schedule a meet & greet.', color: '#f08c3a', bg: 'rgba(240, 140, 58, 0.1)' },
-      'NEEDS_MG': { label: statusMap.MEET_GREET_REQUIRED?.label || 'Meet & Greet Required', msg: 'Ryan will follow up to schedule a meet & greet.', color: '#f08c3a', bg: 'rgba(240, 140, 58, 0.1)' },
+      'MEET_GREET_REQUIRED': { label: statusMap.MEET_GREET_REQUIRED?.label || 'Meet & Greet Required', msg: `${businessTeamLabel} will follow up to schedule a meet & greet.`, color: '#f08c3a', bg: 'rgba(240, 140, 58, 0.1)' },
+      'NEEDS_MG': { label: statusMap.MEET_GREET_REQUIRED?.label || 'Meet & Greet Required', msg: `${businessTeamLabel} will follow up to schedule a meet & greet.`, color: '#f08c3a', bg: 'rgba(240, 140, 58, 0.1)' },
       'MG_SCHEDULED': { label: 'M&G Scheduled', msg: 'Your meet & greet has been scheduled.', color: '#f08c3a', bg: 'rgba(240, 140, 58, 0.1)' },
       // W4 Option A: quote-phase RequestStatus values are a workflow POSITION on this
       // list surface, not canonical commercial quote state. They collapse to neutral,
@@ -253,8 +318,8 @@ const ClientPortal = () => {
       'QUOTE_NEEDED': { label: 'In Review', msg: 'Your request is being reviewed. Open the request for the latest details.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
       'QUOTE_SENT': { label: 'In Review', msg: 'Your request is being reviewed. See the details below.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
       'QUOTED': { label: 'In Review', msg: 'Your request is being reviewed. See the details below.', color: '#c28b1e', bg: 'rgba(194, 139, 30, 0.1)' },
-      'APPROVED': { label: statusMap.APPROVED?.label || 'Approved', msg: 'Your request has been approved. Ryan will follow up to confirm final scheduling details.', color: '#4a7c59', bg: 'rgba(74, 124, 89, 0.1)' },
-      'BOOKED': { label: statusMap.APPROVED?.label || 'Approved', msg: 'Your request has been approved. Ryan will follow up to confirm final scheduling details.', color: '#4a7c59', bg: 'rgba(74, 124, 89, 0.1)' },
+      'APPROVED': { label: statusMap.APPROVED?.label || 'Approved', msg: `Your request has been approved. ${businessTeamLabel} will follow up to confirm final scheduling details.`, color: '#4a7c59', bg: 'rgba(74, 124, 89, 0.1)' },
+      'BOOKED': { label: statusMap.APPROVED?.label || 'Approved', msg: `Your request has been approved. ${businessTeamLabel} will follow up to confirm final scheduling details.`, color: '#4a7c59', bg: 'rgba(74, 124, 89, 0.1)' },
       'ASSIGNED': { label: 'Scheduled', msg: 'Your visit is scheduled.', color: '#2b6cb0', bg: 'rgba(43, 108, 176, 0.1)' },
       'SCHEDULED': { label: 'Scheduled', msg: 'Your visit is scheduled.', color: '#2b6cb0', bg: 'rgba(43, 108, 176, 0.1)' },
       'COMPLETED': { label: statusMap.COMPLETED?.label || 'Completed', msg: 'This visit has been completed.', color: '#718096', bg: 'rgba(113, 128, 150, 0.1)' },
@@ -320,6 +385,46 @@ const ClientPortal = () => {
       {error && !loadFailed && (
         <div className="card error-card">
           <p className="error-text">{error}</p>
+        </div>
+      )}
+
+      {cancelAcknowledgement && (
+        <div
+          className="card"
+          role="status"
+          aria-live="polite"
+          data-testid="cancellation-submitted-ack"
+          style={{
+            marginBottom: '16px',
+            padding: '16px 20px',
+            borderLeft: '4px solid var(--primary, #2b6cb0)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
+            <div>
+              <strong>Cancellation request submitted — awaiting review</strong>
+              <p style={{ margin: '6px 0 0 0', fontSize: '0.92rem' }}>
+                Your request to cancel <strong>{cancelAcknowledgement.serviceLabel}</strong> for{' '}
+                <strong>{cancelAcknowledgement.petLabel}</strong>
+                {cancelAcknowledgement.datesLabel ? ` (${cancelAcknowledgement.datesLabel})` : ''} has been sent to{' '}
+                {businessTeamLabel}.
+              </p>
+              <p style={{ margin: '6px 0 0 0', fontSize: '0.86rem', color: 'var(--text-secondary, #666)' }}>
+                This booking is now marked <strong>Cancellation Pending</strong> and is not cancelled until reviewed and approved.
+                {cancelAcknowledgement.hasCompletedVisits
+                  ? ' Any visits already completed remain preserved on your booking history.'
+                  : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => setCancelAcknowledgement(null)}
+              aria-label="Dismiss cancellation acknowledgement"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -445,7 +550,7 @@ const ClientPortal = () => {
                           <strong>Cancellation request declined</strong>
                           <p style={{ margin: '4px 0 0 0' }}>
                             {(() => {
-                              const deniedOn = formatDenialDate(req.cancellation_denied_at);
+                              const deniedOn = formatDenialDate(req.cancellation_denied_at, businessTimeZone);
                               return `Your cancellation request was declined${deniedOn ? ` on ${deniedOn}` : ''}. `
                                 + 'Your booking remains active. You can submit another cancellation request '
                                 + 'or contact the business for assistance.';
@@ -470,8 +575,9 @@ const ClientPortal = () => {
                     <div className="booking-actions">
                       {canCancel && (
                         <button 
+                          type="button"
                           className="btn-cancel-custom" 
-                          onClick={() => handleCancelRequest(req)}
+                          onClick={() => openCancelDialog(req)}
                         >
                           Cancel
                         </button>
@@ -484,6 +590,106 @@ const ClientPortal = () => {
           )
         )}
       </div>
+
+      {cancelDialogTarget && (
+        <div
+          className="modal-overlay"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+            zIndex: 4000,
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="client-cancel-dialog-title"
+            data-testid="client-cancellation-dialog"
+            className="card"
+            style={{ width: 'min(520px, 100%)', padding: '24px' }}
+          >
+            <h3 id="client-cancel-dialog-title" style={{ marginTop: 0 }}>
+              Request Booking Cancellation
+            </h3>
+            <p style={{ margin: '8px 0', fontSize: '0.93rem' }}>
+              Submit a cancellation request for{' '}
+              <strong>
+                {getKnownServiceTypeLabel(cancelDialogTarget.service_type) ??
+                  (cancelDialogTarget.service_type?.replace(/_/g, ' ') || 'Pet Care Visit')}
+              </strong>{' '}
+              ({formatBookingPetDisplay(cancelDialogTarget, 'your pet')}
+              {formatVisitDates(cancelDialogTarget) ? ` · ${formatVisitDates(cancelDialogTarget)}` : ''})?
+            </p>
+            {isWithinTwentyFourHours(cancelDialogTarget) && (
+              <div
+                role="note"
+                data-testid="client-cancel-24h-warning"
+                style={{
+                  margin: '12px 0',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  borderLeft: '4px solid #d97706',
+                  background: 'rgba(217, 119, 6, 0.1)',
+                  fontSize: '0.88rem',
+                }}
+              >
+                <strong>Within 24 hours of scheduled care:</strong> Cancellations requested within 24 hours of a scheduled visit may be subject to a late-cancellation fee.
+              </div>
+            )}
+            <p style={{ margin: '8px 0 12px', fontSize: '0.86rem', color: 'var(--text-secondary, #666)' }}>
+              Submitting this form requests cancellation and marks the booking <strong>Cancellation Pending</strong> while{' '}
+              {businessTeamLabel} reviews it. Any already-completed visits remain preserved on your booking record.
+            </p>
+
+            {cancelDialogError && (
+              <p role="alert" style={{ color: '#dc2626', fontWeight: 600, margin: '0 0 12px' }}>
+                {cancelDialogError}
+              </p>
+            )}
+
+            <form onSubmit={submitCancelRequest}>
+              <div className="field" style={{ marginBottom: '16px' }}>
+                <label htmlFor="client-cancel-reason" style={{ display: 'block', fontWeight: 600, marginBottom: '6px' }}>
+                  Reason for cancellation (optional)
+                </label>
+                <textarea
+                  id="client-cancel-reason"
+                  rows={3}
+                  maxLength={500}
+                  value={cancelReason}
+                  disabled={isSubmittingCancel}
+                  onChange={(e) => setCancelReason(e.target.value)}
+                  placeholder="Let the care team know why your plans changed..."
+                  style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border, #ccc)' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  disabled={isSubmittingCancel}
+                  onClick={closeCancelDialog}
+                >
+                  Keep Booking
+                </button>
+                <button
+                  type="submit"
+                  className="button-primary"
+                  disabled={isSubmittingCancel}
+                >
+                  {isSubmittingCancel ? 'Submitting...' : 'Submit Cancellation Request'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
