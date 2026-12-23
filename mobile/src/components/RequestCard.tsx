@@ -12,6 +12,7 @@ import { getServiceTypeLabel } from '../utils/serviceLabels';
 import { approvalConfirmation, bookingPetLabel, canOfferApproval, evaluateQuoteStage } from '../utils/bookingWorkflow';
 import { formatBookingPetDisplay, formatBookingWindow } from '../utils/bookingDisplay';
 import { resolveLinkedVisitIds } from '../utils/occurrences';
+import { summarizeAuthoritativeVisitOutcomes } from '../utils/visitHistorySummary';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -202,6 +203,7 @@ export const RequestCard: React.FC<RequestCardProps> = ({
   const petDisplay = formatBookingPetDisplay(request);
   const windowDisplay = formatBookingWindow(request);
   const hasExplicitWindow = windowDisplay !== 'Schedule not specified';
+  const visitOutcomeSummary = summarizeAuthoritativeVisitOutcomes(request);
   const savedCompletionNotes = canManage
     ? (request.job_completion_summary?.jobs || [])
         .filter((j) => typeof j?.visit_notes === 'string' && j.visit_notes.trim().length > 0)
@@ -230,6 +232,14 @@ export const RequestCard: React.FC<RequestCardProps> = ({
           </View>
           <StatusBadge status={request.status} request={request} />
         </View>
+        {visitOutcomeSummary.isMixedOutcome && visitOutcomeSummary.label ? (
+          <View style={styles.mixedOutcomeBanner} testID="card-mixed-outcome-summary">
+            <Text style={styles.mixedOutcomeTitle}>{visitOutcomeSummary.label}</Text>
+            {visitOutcomeSummary.detail ? (
+              <Text style={styles.mixedOutcomeDetail}>{visitOutcomeSummary.detail}</Text>
+            ) : null}
+          </View>
+        ) : null}
 
         <View style={styles.details}>
           <View style={styles.row}>
@@ -427,6 +437,25 @@ const styles = StyleSheet.create({
   },
   headerLeft: {
     flex: 1,
+  },
+  mixedOutcomeBanner: {
+    backgroundColor: COLORS.warning + '18',
+    borderColor: COLORS.warning,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    marginBottom: 10,
+  },
+  mixedOutcomeTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.warning,
+  },
+  mixedOutcomeDetail: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginTop: 2,
   },
   clientName: {
     fontSize: 16,

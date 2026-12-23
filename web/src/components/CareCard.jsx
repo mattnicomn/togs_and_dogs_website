@@ -498,27 +498,76 @@ const CareCard = ({ pet, onClose, onUpdate, onStatusUpdate, onReviewCancellation
               />
             )}
 
-            {/* Release 8Z: CareCard Visit Schedule Breakdown */}
-            {canReadCompletionNotes && effectiveCompletionSummary && (
+            {/* Release 8Z / AG-4A: CareCard Visit Schedule Breakdown & Mixed-Outcome Summary */}
+            {canReadCompletionNotes && effectiveCompletionSummary && Array.isArray(effectiveCompletionSummary.jobs) && (
               <section className="card-section" style={{ marginTop: '24px' }}>
-                <h3>Visit Schedule ({effectiveCompletionSummary.completed}/{effectiveCompletionSummary.total} completed)</h3>
+                {(() => {
+                  const jobsList = effectiveCompletionSummary.jobs;
+                  const totalCount = jobsList.length;
+                  const completedCount = jobsList.filter((j) => j?.status === 'COMPLETED').length;
+                  const cancelledCount = jobsList.filter((j) => j?.status === 'CANCELLED').length;
+                  const isMixedCancelled =
+                    totalCount > 0 &&
+                    completedCount > 0 &&
+                    cancelledCount > 0 &&
+                    completedCount + cancelledCount === totalCount;
+                  const mixedLabel =
+                    cancelledCount === 1
+                      ? 'Partially Completed — Remaining Visit Cancelled'
+                      : 'Partially Completed — Remaining Visits Cancelled';
+                  return (
+                    <>
+                      <h3>Visit Schedule ({completedCount}/{totalCount} completed)</h3>
+                      {isMixedCancelled && (
+                        <div
+                          role="status"
+                          data-testid="carecard-mixed-outcome-summary"
+                          style={{
+                            marginTop: '10px',
+                            padding: '10px 14px',
+                            borderRadius: '8px',
+                            borderLeft: '4px solid var(--warning, #d97706)',
+                            background: 'rgba(217, 119, 6, 0.1)',
+                            fontSize: '0.88rem',
+                          }}
+                        >
+                          <strong>{mixedLabel}</strong>
+                          <span style={{ display: 'block', marginTop: '2px', fontSize: '0.8rem', color: 'var(--text-muted, #6c757d)' }}>
+                            {completedCount} of {totalCount} visits completed · {cancelledCount} cancelled
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
                   {effectiveCompletionSummary.jobs.map((job, idx) => {
                     const isDone = job.status === 'COMPLETED';
+                    const isCancelledJob = job.status === 'CANCELLED';
+                    const jobWindowLabel = formatBookingWindow(pet._originItem || pet, job);
+                    const assignedSitterLabel =
+                      job.worker_name || pet._originItem?.worker_name || pet._originItem?.assigned_sitter || 'Unassigned';
                     return (
                       <div key={job.job_id || idx} className="content-box" style={{
-                        borderLeft: isDone ? '4px solid var(--success, #10b981)' : '4px solid var(--primary, #3b82f6)',
+                        borderLeft: isDone
+                          ? '4px solid var(--success, #10b981)'
+                          : isCancelledJob
+                            ? '4px solid var(--danger, #ef4444)'
+                            : '4px solid var(--primary, #3b82f6)',
                         padding: '12px 16px',
                         background: 'var(--bg-muted, #f8f9fa)'
                       }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                           <span style={{ fontWeight: '700', fontSize: '0.9rem' }}>
-                            {isDone ? '✅' : '⏳'} Visit {job.occurrence_index || (idx + 1)} — {job.occurrence_date ? new Date(job.occurrence_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Date TBD'}
+                            {isDone ? '✅' : isCancelledJob ? '🚫' : '⏳'} Visit {job.occurrence_index || (idx + 1)} — {job.occurrence_date ? new Date(job.occurrence_date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Date TBD'}
                           </span>
-                          <span className={`status-chip status-chip--${job.status.toLowerCase().replace(/_/g, '-')}`} style={{ margin: 0, padding: '2px 8px', fontSize: '0.7rem' }}>
+                          <span className={`status-chip status-chip--${String(job.status || '').toLowerCase().replace(/_/g, '-')}`} style={{ margin: 0, padding: '2px 8px', fontSize: '0.7rem' }}>
                             {job.status}
                           </span>
                         </div>
+                        <p style={{ margin: '6px 0 0 0', fontSize: '0.82rem', color: 'var(--text-muted, #6c757d)' }}>
+                          <strong>Window:</strong> {jobWindowLabel} · <strong>Staff:</strong> {assignedSitterLabel}
+                        </p>
                         {isDone ? (
                           <div style={{ marginTop: '8px', fontSize: '0.85rem', color: 'var(--text-muted, #6c757d)' }}>
                             <p style={{ margin: '2px 0' }}>

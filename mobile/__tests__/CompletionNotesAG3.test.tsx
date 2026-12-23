@@ -146,7 +146,7 @@ describe('AG-3 completion notes discoverability, persistence, and history', () =
       });
 
       mockRead
-        .mockResolvedValueOnce(initial) // Load / refresh visits
+        .mockResolvedValueOnce(initial) // automatic mount hydration
         .mockResolvedValueOnce(initial) // AppState foreground refresh
         .mockResolvedValueOnce(afterCompleteRead); // post-complete authoritative refresh
 
@@ -157,7 +157,6 @@ describe('AG-3 completion notes discoverability, persistence, and history', () =
         />,
       );
 
-      await fireEvent.press(view.getByText('Load / refresh visits'));
       await fireEvent.press(await view.findByText(/^Visit 1:/));
 
       // Pet, exact date, and window context are shown right above the inline Completion Note field

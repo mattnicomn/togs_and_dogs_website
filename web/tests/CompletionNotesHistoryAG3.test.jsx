@@ -124,6 +124,9 @@ describe('AG-3 web CareCard persisted completion-note history', () => {
     );
 
     expect(await screen.findByText(/Visit 1 completed before Visit 2 was cancelled\./)).toBeInTheDocument();
+    expect(screen.getByTestId('carecard-mixed-outcome-summary')).toHaveTextContent(
+      'Partially Completed — Remaining Visit Cancelled',
+    );
   });
 
   it('never fetches admin request details or exposes completion notes to client role', async () => {

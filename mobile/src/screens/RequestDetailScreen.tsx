@@ -34,6 +34,7 @@ import {
 } from '../utils/bookingDisplay';
 import { canViewerReadVisitNotes, evaluateQuoteStage, normalizeViewerIdentity } from '../utils/bookingWorkflow';
 import { resolveLinkedVisitIds } from '../utils/occurrences';
+import { summarizeAuthoritativeVisitOutcomes } from '../utils/visitHistorySummary';
 
 type DetailActiveModal =
   | null
@@ -178,7 +179,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   };
 
   // Refresh is read-only; never retry a mutation or guess a child identity.
-  const refreshBooking = async () => {
+  const refreshBooking = async (options: { autoHydrate?: boolean } = {}) => {
     if (!request?.request_id || !request?.client_id) return;
     if (refreshLockRef.current || visitMutationLockRef.current || mutationLockRef.current || isMutating) return;
     refreshLockRef.current = true;
@@ -187,7 +188,12 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     const sequence = ++requestSequenceRef.current;
     try {
       const fresh = await getAdminRequest(request.request_id, request.client_id);
-      if (fresh.request_id !== request.request_id || fresh.client_id !== request.client_id) throw new Error('Booking identity changed. Reopen the booking before continuing.');
+      if (!fresh && options.autoHydrate) {
+        return;
+      }
+      if (!fresh || fresh.request_id !== request.request_id || fresh.client_id !== request.client_id) {
+        throw new Error('Booking identity changed. Reopen the booking before continuing.');
+      }
       if (!mountedRef.current || sequence !== requestSequenceRef.current) return;
       setRequest(fresh);
       if (initialOccurrence || jobId) {
@@ -220,6 +226,48 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     }
   };
 
+  // AG-4A: Automatic read-only booking-detail hydration when occurrence details are
+  // missing on a parent booking summary view. Never runs when an exact occurrence/jobId
+  // was already routed or while a pending cancellation awaits review (CancellationDecisionPanel
+  // owns that read for owner/admin and staff triggers no read).
+  const autoHydratedKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (initialOccurrence || jobId) return;
+    const reqId = request?.request_id;
+    const clientId = request?.client_id;
+    if (!reqId || !clientId) return;
+    const canRead = role === 'owner' || role === 'admin' || role === 'staff';
+    if (!canRead) return;
+    const statusUpper = String(request?.status || '').toUpperCase();
+    const postApprovalVisitStatuses = [
+      'APPROVED',
+      'ASSIGNED',
+      'SCHEDULED',
+      'JOB_CREATED',
+      'IN_PROGRESS',
+      'COMPLETED',
+      'CANCELLED',
+      'ARCHIVED',
+    ];
+    if (!postApprovalVisitStatuses.includes(statusUpper)) return;
+    const hasEmbeddedJobs =
+      Array.isArray(request?.job_completion_summary?.jobs) && request.job_completion_summary.jobs.length > 0;
+    if (hasEmbeddedJobs || visitsLoaded) return;
+    const linked = resolveLinkedVisitIds(request);
+    const expectsVisitDetails =
+      linked === null ||
+      linked.length > 1 ||
+      (linked.length === 1 && statusUpper === 'COMPLETED') ||
+      (['COMPLETED', 'CANCELLED', 'ARCHIVED'].includes(statusUpper) &&
+        ((request?.selected_dates?.length ?? 0) > 1 || Number(request?.completed_count || 0) > 0));
+    if (!expectsVisitDetails) return;
+
+    const hydrationKey = `${reqId}::${clientId}::${statusUpper}`;
+    if (autoHydratedKeyRef.current === hydrationKey) return;
+    autoHydratedKeyRef.current = hydrationKey;
+    void refreshBooking({ autoHydrate: true });
+  }, [request?.request_id, request?.client_id, request?.status, role, initialOccurrence, jobId, visitsLoaded]);
+
   // Safe foreground recovery after lock/unlock or app switch: never repeat a
   // mutation; only trigger a sequence-guarded read-only refresh if visits were loaded.
   useAppForeground(() => {
@@ -237,6 +285,10 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
     if (!mountedRef.current || !fresh) return;
     if (fresh.request_id !== request.request_id || fresh.client_id !== request.client_id) return;
     setRequest(fresh);
+    setRefreshError(null);
+    if (Array.isArray(fresh.job_completion_summary?.jobs)) {
+      setVisitsLoaded(true);
+    }
     if (initialOccurrence || jobId) {
       const exactId = occurrence?.job_id || jobId;
       const exact = projectOccurrences(fresh).find(item => item.job_id === exactId && !item.actionBlocked);
@@ -701,6 +753,38 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
   const parentVisitView = !initialOccurrence && !jobId;
   const hasAuthoritativeVisits = Array.isArray(request.job_completion_summary?.jobs) && request.job_completion_summary.jobs.length > 0;
   const visits = visitsLoaded || hasAuthoritativeVisits ? projectOccurrences(request) : [];
+  const linkedVisitIds = resolveLinkedVisitIds(request);
+  const terminalHistoryStatuses = ['COMPLETED', 'CANCELLED', 'ARCHIVED', 'DECLINED', 'DELETED'];
+  const isReadOnlyHistoryBooking = terminalHistoryStatuses.includes(String(request.status || '').toUpperCase());
+  const hasBlockedVisitRow = visits.some((v) => Boolean(v.actionBlocked) || !v.job_id);
+  const hasVerifiedMultiVisitSummary =
+    hasAuthoritativeVisits &&
+    linkedVisitIds !== null &&
+    !request.occurrence_hydration_failed &&
+    !hasBlockedVisitRow;
+  const hasExecutableChildVisit =
+    hasVerifiedMultiVisitSummary && visits.some((v) => String(v.status || '').toUpperCase() === 'ASSIGNED');
+  const needsNeutralVisitSelection =
+    parentVisitView &&
+    !occurrence &&
+    !hasExactJob &&
+    hasVerifiedMultiVisitSummary &&
+    !isReadOnlyHistoryBooking;
+  const hasUnverifiedHistoryWarning =
+    canReadVisits &&
+    isReadOnlyHistoryBooking &&
+    !isRefreshing &&
+    (linkedVisitIds === null ||
+      Boolean(request.occurrence_hydration_failed) ||
+      (Array.isArray(linkedVisitIds) && linkedVisitIds.length > 1 && !hasVerifiedMultiVisitSummary));
+  const showExactVisitErrorInFooter =
+    canExecuteVisits &&
+    isAssigned &&
+    !hasExactJob &&
+    !isReadOnlyHistoryBooking &&
+    !isRefreshing &&
+    !needsNeutralVisitSelection;
+  const visitOutcomeSummary = summarizeAuthoritativeVisitOutcomes(request);
   const canShowVisitsCard =
     canReadVisits &&
     (request.status === 'ASSIGNED' ||
@@ -819,7 +903,7 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
             <View style={styles.card}>
               <Text style={styles.sectionHeader}>Next step</Text>
               <Text>{nextStep || 'Review the booking details. Use web client management for profile, account-linking and invitation steps not available here.'}</Text>
-              <TouchableOpacity accessibilityRole="button" onPress={refreshBooking} disabled={isRefreshing || isMutating}>
+              <TouchableOpacity accessibilityRole="button" onPress={() => refreshBooking()} disabled={isRefreshing || isMutating}>
                 <Text>{isRefreshing ? 'Refreshing booking…' : 'Refresh booking'}</Text>
               </TouchableOpacity>
             </View>
@@ -827,20 +911,60 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
           {canShowVisitsCard && (
             <View style={styles.card}>
               <Text style={styles.sectionHeader}>Visits in this booking</Text>
-              <Text>Select an exact visit before starting or completing it. Owners, admins and the assigned staff member can start and complete visits; Change Staff changes assignment, not visit progress.</Text>
-              <TouchableOpacity accessibilityRole="button" onPress={refreshBooking} disabled={isRefreshing || isMutating}>
+              {!isReadOnlyHistoryBooking ? (
+                <Text>Select an exact visit before starting or completing it. Owners, admins and the assigned staff member can start and complete visits; Change Staff changes assignment, not visit progress.</Text>
+              ) : (
+                <Text>Individual visit outcomes, scheduled windows, and assigned staff for this booking.</Text>
+              )}
+              <TouchableOpacity accessibilityRole="button" onPress={() => refreshBooking()} disabled={isRefreshing || isMutating}>
                 <Text>{isRefreshing ? 'Loading visits…' : 'Load / refresh visits'}</Text>
               </TouchableOpacity>
               {visitsLoaded && visits.length === 0 && <Text>No visits returned yet. Refresh after job setup finishes.</Text>}
+              {needsNeutralVisitSelection && hasExecutableChildVisit && (
+                <Text style={styles.selectionPromptText} testID="visit-selection-prompt">
+                  Select a visit below to start or complete it.
+                </Text>
+              )}
+              {hasUnverifiedHistoryWarning && (
+                <Text accessibilityRole="alert" style={styles.errorText} testID="history-verification-warning">
+                  Individual visit history could not be verified completely. Tap Load / refresh visits to retry.
+                </Text>
+              )}
               {parentVisitView && visits.map((item, index) => {
                 const resolution = resolveActionJobId(request, item);
                 const blocked = !resolution.jobId || Boolean(item.actionBlocked);
+                const isSelectedVisit = Boolean(occurrence?.job_id && item.job_id && occurrence.job_id === item.job_id);
+                const assignedWorkerDisplay =
+                  item.worker_name || request.worker_name || request.assigned_sitter || item.worker_id || 'Unassigned';
+                const visitExecutionBadge =
+                  item.status === 'COMPLETED'
+                    ? 'Completed'
+                    : item.status === 'CANCELLED'
+                      ? 'Cancelled'
+                      : item.started_at
+                        ? 'In Progress'
+                        : item.status;
                 return (
-                  <View key={item.job_id || 'blocked-' + index} style={{ marginTop: 6 }}>
-                    <TouchableOpacity accessibilityRole="button" disabled={blocked || isRefreshing || isMutating}
-                      onPress={() => { setOccurrence(item); setMutationError(null); }}>
-                      <Text>{`Visit ${index + 1}: ${item.occurrence_date || 'Date unavailable'} · ${formatBookingWindow(request, item)} · ${item.status}`}</Text>
-                      {blocked && <Text>Refresh required: exact visit identity unavailable.</Text>}
+                  <View
+                    key={item.job_id || 'blocked-' + index}
+                    style={[
+                      styles.visitSelectRow,
+                      isSelectedVisit && styles.visitSelectRowActive,
+                    ]}
+                  >
+                    <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isSelectedVisit, disabled: blocked || isRefreshing || isMutating }}
+                      disabled={blocked || isRefreshing || isMutating}
+                      onPress={() => { setOccurrence(item); setMutationError(null); }}
+                    >
+                      <Text style={isSelectedVisit ? styles.visitSelectTitleActive : styles.visitSelectTitle}>
+                        {`Visit ${index + 1}: ${item.occurrence_date || 'Date unavailable'} · ${formatBookingWindow(request, item)} · ${item.status}`}
+                      </Text>
+                      <Text style={styles.datesSubText}>
+                        {`Outcome: ${visitExecutionBadge} · Staff: ${assignedWorkerDisplay}${isSelectedVisit ? ' · Selected' : ''}`}
+                      </Text>
+                      {blocked && <Text style={styles.errorText}>Refresh required: exact visit identity unavailable.</Text>}
                     </TouchableOpacity>
                     {item.visit_notes && canViewerReadVisitNotes(role, rawViewerUser, request, item) ? (
                       <Text style={styles.datesSubText}>{`Saved completion note: ${item.visit_notes}`}</Text>
@@ -848,11 +972,13 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
                   </View>
                 );
               })}
-              {occurrence && <Text>Selected visit: {occurrence.occurrence_date || 'Date unavailable'} · {formatBookingWindow(request, occurrence)} · {occurrence.status}</Text>}
+              {occurrence && !occurrence.actionBlocked && (
+                <Text>Selected visit: {occurrence.occurrence_date || 'Date unavailable'} · {formatBookingWindow(request, occurrence)} · {occurrence.status}</Text>
+              )}
             </View>
           )}
           {/* Discoverable Completion Note Input directly in the visit execution area */}
-          {isAssigned && canExecuteVisits && (
+          {isAssigned && canExecuteVisits && !isReadOnlyHistoryBooking && (
             <View style={styles.card}>
               <Text style={styles.sectionHeader}>Completion Note (optional)</Text>
               <Text style={styles.datesSubText}>{selectedVisitContextLabel}</Text>
@@ -907,6 +1033,14 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
               <Text style={styles.petTitle}>🐾 {formatBookingPetDisplay(request)}</Text>
               <StatusBadge status={request.status} />
             </View>
+            {visitOutcomeSummary.isVerified && visitOutcomeSummary.label && (visitOutcomeSummary.isMixedOutcome || visitOutcomeSummary.total > 1) && (
+              <View style={styles.mixedOutcomeBanner} testID="visit-outcome-summary">
+                <Text style={styles.mixedOutcomeTitle}>{visitOutcomeSummary.label}</Text>
+                {visitOutcomeSummary.detail ? (
+                  <Text style={styles.mixedOutcomeDetail}>{visitOutcomeSummary.detail}</Text>
+                ) : null}
+              </View>
+            )}
             
             <View style={styles.divider} />
             {canManage && quoteStage.label && (
@@ -1204,9 +1338,14 @@ export const RequestDetailScreen = ({ route, navigation }: any) => {
         {/* Sticky Action Footer */}
         {showFooter && (
           <View style={styles.actionFooter}>
-            {canExecuteVisits && isAssigned && !hasExactJob && (
+            {showExactVisitErrorInFooter && (
               <View style={styles.footerErrorContainer}>
                 <Text style={styles.footerErrorText}>{actionResolution.error}</Text>
+              </View>
+            )}
+            {canExecuteVisits && isAssigned && needsNeutralVisitSelection && hasExecutableChildVisit && (
+              <View style={styles.footerNeutralContainer}>
+                <Text style={styles.footerNeutralText}>Select an exact visit above to enable Start or Complete.</Text>
               </View>
             )}
             {mutationError && (
@@ -1386,6 +1525,69 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  visitSelectRow: {
+    marginTop: 8,
+    padding: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.borderSoft,
+    backgroundColor: COLORS.background,
+  },
+  visitSelectRowActive: {
+    borderColor: COLORS.primary,
+    backgroundColor: COLORS.cardBg,
+  },
+  visitSelectTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: COLORS.text,
+  },
+  visitSelectTitleActive: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.primary,
+  },
+  selectionPromptText: {
+    marginTop: 8,
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.primary,
+  },
+  mixedOutcomeBanner: {
+    marginTop: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.warning,
+    backgroundColor: COLORS.warning + '18',
+  },
+  mixedOutcomeTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.warning,
+  },
+  mixedOutcomeDetail: {
+    fontSize: 12,
+    color: COLORS.textMuted,
+    marginTop: 2,
+  },
+  footerNeutralContainer: {
+    width: '100%',
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    marginBottom: 8,
+    borderRadius: 8,
+    backgroundColor: COLORS.background,
+    borderWidth: 1,
+    borderColor: COLORS.borderSoft,
+  },
+  footerNeutralText: {
+    fontSize: 13,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    fontWeight: '600',
   },
   petTitle: {
     fontSize: 20,
